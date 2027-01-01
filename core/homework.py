@@ -4,6 +4,10 @@ import re
 import unicodedata
 
 
+def has_answer_body(answer):
+    return any(str(t).strip() for t in answer.get("text") or []) or bool(answer.get("images"))
+
+
 def attachment_info(answers):
     attachments = []
     has_attachment = manual = False
@@ -14,8 +18,7 @@ def attachment_info(answers):
         attachments.extend(item for item in files if isinstance(item, dict))
         attached = bool(files or answer.get("has_attachment"))
         has_attachment |= attached
-        has_body = any(str(t).strip() for t in answer.get("text") or []) or answer.get("images")
-        manual |= bool(answer.get("needs_manual_review") or (attached and not has_body))
+        manual |= bool(answer.get("needs_manual_review") or (attached and not has_answer_body(answer)))
     return dict(has_attachment=has_attachment, needs_manual_review=manual, attachments=attachments)
 
 

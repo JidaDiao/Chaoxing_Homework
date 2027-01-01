@@ -259,7 +259,7 @@ class HomeworkGrader(IHomeworkGrader):
                 lower_bound = min(min_prepare, upper_bound)
                 if upper_bound <= 0:
                     logging.error("Sample size unavailable, skip homework: %s", homework_id)
-                    return
+                    return student_score_final
 
                 sample_number = min(sample_number, upper_bound)
                 if sample_number < lower_bound:
@@ -528,7 +528,7 @@ class HomeworkGrader(IHomeworkGrader):
             )
             if sample_number <= 0:
                 logging.error("Sample size unavailable for completions, skip homework")
-                return
+                return student_score_final
 
             prepare_prompt = self.message_builder.gen_prepare_system_prompt(
                 homework_data, sample_number
@@ -544,7 +544,7 @@ class HomeworkGrader(IHomeworkGrader):
 
         if not grading_standard:
             logging.error("Missing grading standard, skip completions grading")
-            return
+            return student_score_final
 
         few_shot_prompt = self.message_builder.gen_few_shot_learning_system_prompt(
             homework_data, grading_standard

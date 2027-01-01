@@ -5,6 +5,7 @@ import hashlib
 import logging
 import re
 from collections import Counter
+from copy import deepcopy
 from core.homework import align_question, attachment_info
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -275,6 +276,7 @@ class HomeworkProcessor:
         client = CrawlerClient(page)
         status = "failed"
         message: Optional[str] = None
+        submitted = False
         try:
             await client.goto(grading_url)
             await page.wait_for_load_state("domcontentloaded")
@@ -369,10 +371,16 @@ class HomeworkProcessor:
             # Register before set_input_files; some templates submit on change.
             posted = asyncio.get_running_loop().create_future()
 
+            def track_submission(request):
+                nonlocal submitted
+                if "importScore" in request.url and request.method == "POST":
+                    submitted = True
+
             def capture(response):
                 if not posted.done() and "importScore" in response.url and response.request.method == "POST":
                     posted.set_result(response)
 
+            page.on("request", track_submission)
             page.on("response", capture)
 
             async def wait_upload_response():
@@ -399,11 +407,7 @@ class HomeworkProcessor:
 
             await file_input.set_input_files(str(template_path))
 
-            response = None
-            if not requires_click:
-                response = await wait_upload_response()
-
-            if requires_click:
+            if requires_click and not submitted:
                 upload_selectors = [
                     "button:has-text(\"上传\")",
                     "button:has-text(\"导入\")",
@@ -431,10 +435,10 @@ class HomeworkProcessor:
                                 break
                         if clicked:
                             break
-                if not clicked:
+                if not clicked and not submitted:
                     return {"status": "failed", "message": "未找到上传按钮"}
-                response = await wait_upload_response()
 
+            response = await wait_upload_response()
             parsed = await parse_upload_response(response)
             if parsed:
                 return parsed
@@ -457,6 +461,12 @@ class HomeworkProcessor:
                         return {"status": "failed", "message": message}
 
             raise UploadUnconfirmed("未能确认导入结果，请核对平台记录")
+        except UploadUnconfirmed:
+            raise
+        except Exception as exc:
+            if submitted:
+                raise UploadUnconfirmed("导入请求已发出，未能确认结果，请核对平台记录") from exc
+            raise
         finally:
             try:
                 await page.close()
@@ -551,7 +561,13 @@ class HomeworkProcessor:
         answers = []
         for block in BeautifulSoup(html, "html.parser").select("div.mark_item1"):
             description = self._extract_content(block.select_one(".hiddenTitle, .mark_name"))
-            title = block.get_text(" ", strip=True)
+            # Answer examples may quote a different question type and point value.
+            header = deepcopy(block)
+            for node in header.select(
+                'dl[id^="stuanswer_"], dl[id^="correctanswer_"], .mark_key, .mark_answer, .mark_right, .rightAnswer'
+            ):
+                node.decompose()
+            title = header.get_text(" ", strip=True)
             match = re.search(r"[(（]\s*([^()（）,，]{1,16})\s*[,，]\s*(\d+(?:\.\d+)?)\s*分\s*[)）]", title)
             kind = match[1].strip() if match else None
             maximum = float(match[2]) if match else None

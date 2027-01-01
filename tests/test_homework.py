@@ -78,6 +78,33 @@ def test_student_identity_attachments_and_alignment():
     assert payload["学生回答"][second]["题目1"]["text"] == ["AC"]
 
 
+@pytest.mark.parametrize("student, reference", [("(单选题, 100分)", "示例"), ("正文", "（判断题，2分）")])
+def test_answer_text_cannot_define_question_type_or_score(student, reference):
+    html = f"""<div class="mark_item1"><div class="hiddenTitle">说明题</div>
+        <dl id="stuanswer_8">{student}</dl>
+        <dl id="correctanswer_8">参考答案：{reference}</dl></div>"""
+    question, = HomeworkProcessor(None)._parse_student_answers(html)
+    assert question["question_type"] is None and question["max_score"] is None
+    assert not question["is_objective"]
+    assert question["student_answer"]["text"] == [student]
+    assert question["correct_answer"] == reference
+
+
+@pytest.mark.parametrize("sample_size", [0, 1])
+def test_completions_early_exit_preserves_scores(tmp_path, monkeypatch, sample_size):
+    grader = HomeworkGrader(parse_config(["--api_key", "offline"]))
+    grader.completions_client = Mock()
+    grader.message_builder = Mock()
+    grader.file_manager = Mock()
+    monkeypatch.setattr(grader, "_resolve_sample_size", lambda available: sample_size)
+    monkeypatch.setattr("grader.homework_grader.ScoreProcessor.prepare_score", Mock(return_value=""))
+    saved = {"graded": {"score": 90}}
+    scores = grader._run_completions_flow(
+        {"maximum": 100}, {"pending": []}, {}, saved, None, str(tmp_path), Mock()
+    )
+    assert scores == {"graded": {"score": 90}}
+
+
 def test_normalized_stem_and_partial_crawl():
     processor = HomeworkProcessor(None)
     items = processor._parse_student_answers(

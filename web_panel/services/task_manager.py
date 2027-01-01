@@ -741,11 +741,11 @@ class TaskManager:
 
     @staticmethod
     async def _recover_driver(browser, generation, cookies, exc):
-        message = f"{type(exc).__name__} {exc}".lower()
-        if not browser.is_alive() or any(part in message for part in (
-            "connection closed", "targetclosederror", "browser has been closed",
-            "target closed", "browser disconnected",
-        )):
+        # Playwright also reports "Target page, context or browser has been closed"
+        # for a single closed page. A retry already opens a fresh context.
+        message = str(exc).lower().replace("target page, context or browser has been closed", "")
+        disconnected = ("connection closed", "browser has been closed", "browser disconnected")
+        if not browser.is_alive() or any(part in message for part in disconnected):
             browser.set_cookies(cookies)
             await browser.restart(generation)
 
@@ -821,6 +821,8 @@ class TaskManager:
                             started_at = datetime.utcnow()
                             try:
                                 async with browser.new_context() as context:
+                                    # A concurrent restart may have completed while waiting for the context.
+                                    generation = browser.generation
                                     processor = HomeworkProcessor(
                                         context,
                                         max_concurrent=1,

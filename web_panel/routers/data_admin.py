@@ -8,7 +8,7 @@ from typing import Dict, List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from core.homework import attachment_info, student_info
+from core.homework import attachment_info, has_answer_body, student_info
 from .. import crud, schemas, dependencies, models
 
 router = APIRouter(
@@ -106,13 +106,18 @@ def list_assignments(class_id: str, db: Session = Depends(dependencies.get_db)):
         except ValueError:
             continue
         if isinstance(payload, dict) and isinstance(payload.get("学生回答"), dict):
-            infos = (student_info(payload, name) for name in payload["学生回答"])
-            counts[assignment_id] = sum(i["needs_manual_review"] and i["has_attachment"] for i in infos)
+            review_count = 0
+            attachment_review = False
+            for name in payload["学生回答"]:
+                info = student_info(payload, name)
+                if info["needs_manual_review"]:
+                    review_count += 1
+                    attachment_review |= info["has_attachment"]
+            counts[assignment_id] = review_count, attachment_review
     output = []
     for row in assignments:
         item = schemas.Assignment.model_validate(row)
-        item.manual_review_count = counts.get(row.id, 0)
-        item.has_attachment_manual_review = item.manual_review_count > 0
+        item.manual_review_count, item.has_attachment_manual_review = counts.get(row.id, (0, False))
         output.append(item)
     return output
 
@@ -218,6 +223,7 @@ def update_student(
     answers = data.get("学生回答") or {}
     if not isinstance(answers, dict) or student_name not in answers:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="学生不存在")
+    previous = answers[student_name]
     target_name = payload.name or student_name
     if target_name != student_name:
         if target_name in answers:
@@ -226,6 +232,16 @@ def update_student(
         if student_name in meta:
             meta[target_name] = {**meta.pop(student_name), "name": target_name}
         answers.pop(student_name, None)
+    # The JSON editor echoes the crawler's derived flag when a teacher adds a body.
+    # Only clear a previously attachment-only flag, leaving other review reasons intact.
+    for key, answer in payload.answers.items():
+        old = previous.get(key) if isinstance(previous, dict) else None
+        if (
+            isinstance(old, dict) and old.get("needs_manual_review")
+            and (old.get("has_attachment") or old.get("attachments")) and not has_answer_body(old)
+            and isinstance(answer, dict) and answer.get("needs_manual_review") and has_answer_body(answer)
+        ):
+            answer["needs_manual_review"] = False
     info = attachment_info(payload.answers)
     meta = data.setdefault("student_meta", {}).setdefault(target_name, {})
     meta.update(has_attachment=info["has_attachment"], needs_manual_review=info["needs_manual_review"])

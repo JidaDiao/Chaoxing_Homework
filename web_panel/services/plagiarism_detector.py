@@ -293,7 +293,7 @@ class PlagiarismDetector:
                     try:
                         image_hash = future.result()
                     except Exception:
-                        return None
+                        continue
                     if image_hash is None:
                         continue
                     for name in sorted(url_to_names[url]):

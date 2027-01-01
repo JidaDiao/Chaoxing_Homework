@@ -100,8 +100,6 @@ class BrowserManager:
     @asynccontextmanager
     async def new_context(self, with_cookies: bool = True) -> AsyncIterator[BrowserContext]:
         """Create a new context guarded by the semaphore."""
-        if not self._browser:
-            raise RuntimeError("Browser is not started")
         async with self._context_semaphore:
             context = await self._create_context()
             try:
@@ -114,8 +112,6 @@ class BrowserManager:
 
     async def _create_context(self) -> BrowserContext:
         """Create a browser context with defaults configured."""
-        if not self._browser:
-            raise RuntimeError("Browser is not started")
         options: Dict[str, object] = {
             "viewport": {"width": 1920, "height": 1080},
             "user_agent": (
@@ -126,7 +122,12 @@ class BrowserManager:
         }
         if self.download_path:
             options["accept_downloads"] = True
-        context = await self._browser.new_context(**options)
+        # Wait out a launch/restart, but never hold the lifecycle lock during an upload.
+        async with self._lifecycle_lock:
+            browser = self._browser
+            if browser is None:
+                raise RuntimeError("Browser is not started")
+            context = await browser.new_context(**options)
         context.set_default_timeout(30000)
         return context
 
