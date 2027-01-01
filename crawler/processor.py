@@ -5,14 +5,19 @@ import hashlib
 import logging
 import re
 from collections import Counter
+from contextlib import suppress
 from copy import deepcopy
-from core.homework import align_question, attachment_info
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
+import xlrd
 from bs4 import BeautifulSoup
-from playwright.async_api import BrowserContext
+from playwright.async_api import BrowserContext, Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+from core.homework import align_question, attachment_info
 
 from .client import CrawlerClient
 
@@ -99,171 +104,169 @@ class HomeworkProcessor:
         logging.info("Student data collected: %s", len(student_data))
         return student_data
 
+    @staticmethod
+    async def _template_url(page, grading_url: str) -> Optional[str]:
+        fields = ["courseid", "clazzid", "workid", "mooc", "cpi", "workScoreExportEnc", "moocImportExportUrl"]
+        # Read one coherent set per frame, just as exportScoreTemplate does.
+        for frame in page.frames:
+            try:
+                values = await frame.evaluate(
+                    """ids => Object.fromEntries(ids.map(id =>
+                        [id, document.getElementById(id)?.value?.trim()]))""",
+                    fields,
+                )
+            except PlaywrightError:
+                continue  # A frame may have detached during navigation.
+            if not values or not all(values.get(key) for key in fields):
+                continue
+            base = urljoin(grading_url, values["moocImportExportUrl"]).rstrip("/")
+            parsed = urlparse(base)
+            if (
+                parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.query or parsed.fragment
+            ):
+                raise ValueError("Invalid template export URL")
+            params = {
+                "courseId": values["courseid"], "classId": values["clazzid"],
+                "workId": values["workid"], "mooc": values["mooc"], "isTemplate": "true",
+                "cpi": values["cpi"], "enc": values["workScoreExportEnc"], "addLog": "true",
+            }
+            return f"{base}/export-workscore?{urlencode(params)}"
+        return None
+
+    @staticmethod
+    async def _trigger_template_export(page) -> bool:
+        async def click(selectors, hover=False):
+            for frame in page.frames:
+                for selector in selectors:
+                    locator = frame.locator(selector)
+                    if await locator.count():
+                        if hover:
+                            await locator.first.hover(timeout=5000)
+                        await locator.first.click(timeout=5000)
+                        return True
+            return False
+
+        for frame in page.frames:
+            if await frame.evaluate("() => typeof window.exportScoreTemplate === 'function'"):
+                await frame.evaluate("() => window.exportScoreTemplate(true)")
+                return True
+        if await page.evaluate("() => typeof window.showImportDiv === 'function'"):
+            await page.evaluate("() => window.showImportDiv()")
+        else:
+            await click(["a.piyue_more", "text=更多", "text=More"], hover=True)
+            await click(['a:has-text("导入成绩")', 'a:has-text("导入评分")', 'a:has-text("Import the score")'])
+        return await click([
+            'a:has-text("下载模版")', 'a:has-text("下载模板")',
+            'a:has-text("下载最新评分")', 'a:has-text("Download the latest grade")',
+        ])
+
+    async def _download_template_ui(self, page, client, path: Path) -> Optional[str]:
+        # Register before the click. Chromium can start a download on the opener,
+        # in the popup, or send the export response before the popup is ready.
+        loop = asyncio.get_running_loop()
+        download = loop.create_future()
+        response = loop.create_future()
+        popups = []
+        request_url = None
+
+        def on_download(item):
+            if not download.done():
+                download.set_result(item)
+
+        def on_popup(popup):
+            popups.append(popup)
+            popup.on("download", on_download)
+
+        def is_template(url):
+            parsed = urlparse(url)
+            return (
+                parsed.scheme in ("http", "https")
+                and parsed.path.endswith("/export-workscore")
+                and parse_qs(parsed.query).get("isTemplate", ["true"])[0] == "true"
+            )
+
+        def on_request(request):
+            nonlocal request_url
+            if is_template(request.url):
+                request_url = request.url
+
+        def on_response(item):
+            if not response.done() and is_template(item.url) and not 300 <= item.status < 400:
+                response.set_result(item)
+
+        page.on("download", on_download)
+        page.on("popup", on_popup)
+        self.context.on("request", on_request)
+        self.context.on("response", on_response)
+        try:
+            if not await self._trigger_template_export(page):
+                return None
+            await asyncio.wait([download, response], timeout=self.request_timeout, return_when=asyncio.FIRST_COMPLETED)
+            if response.done() and not download.done():
+                item = response.result()
+                if not item.ok:
+                    raise ValueError("Template export failed")
+                try:
+                    path.write_bytes(await asyncio.wait_for(item.body(), timeout=self.request_timeout))
+                    return item.url
+                except (PlaywrightError, asyncio.TimeoutError):
+                    # Attachment responses may not expose a body to Playwright.
+                    request_url = item.url
+                    await asyncio.wait([download], timeout=1)
+            if download.done():
+                item = download.result()
+                await item.save_as(str(path))
+                return item.url
+            if request_url and await client.download_file(request_url, str(path)):
+                return request_url
+            raise ValueError("No usable template download")
+        finally:
+            self.context.remove_listener("request", on_request)
+            self.context.remove_listener("response", on_response)
+            page.remove_listener("popup", on_popup)
+            page.remove_listener("download", on_download)
+            for popup in popups:
+                popup.remove_listener("download", on_download)
+                with suppress(PlaywrightError):
+                    await popup.close()
+
     async def download_import_template(self, grading_url: str, assignment_id: str) -> Dict[str, Optional[str]]:
-        """Download batch import template for the given assignment."""
-        query = parse_qs(urlparse(grading_url).query)
-
-        def pick(key: str) -> Optional[str]:
-            value = query.get(key)
-            return value[0] if value else None
-
-        course_id = pick("courseid") or pick("courseId")
-        class_id = pick("clazzid") or pick("classId")
-        work_id = pick("workId") or pick("workid") or pick("id") or assignment_id
-        cpi = pick("cpi")
-        enc = pick("enc")
-
-        download_dir = Path("downloads") / "import_templates"
-        download_dir.mkdir(parents=True, exist_ok=True)
-        file_path = download_dir / f"{assignment_id}.xls"
-
-        template_url: Optional[str] = None
+        """Publish only a readable XLS, never an error page or a partial download."""
         page = await self.context.new_page()
         client = CrawlerClient(page)
-        ok = False
+        url = None
         try:
-            if course_id and class_id and work_id and cpi and enc:
-                params = {
-                    "courseId": course_id,
-                    "classId": class_id,
-                    "workId": work_id,
-                    "mooc": "1",
-                    "isTemplate": "true",
-                    "cpi": cpi,
-                    "enc": enc,
-                    "addLog": "true",
-                }
-                template_url = (
-                    "https://mooc-import-export-ans.chaoxing.com/export-workscore?"
-                    + urlencode(params)
-                )
-            else:
-                await client.setup_response_capture(["export-workscore"])
-                await client.setup_request_capture(["export-workscore"])
-                await client.goto(grading_url)
-                await page.wait_for_load_state("domcontentloaded")
-                await page.wait_for_timeout(1500)
-                try:
-                    try:
-                        has_import = await page.evaluate("() => typeof window.showImportDiv === 'function'")
-                    except Exception:
-                        has_import = False
-                    if has_import:
-                        await page.evaluate("() => window.showImportDiv()")
-                        await page.wait_for_timeout(300)
-                        try:
-                            has_export = await page.evaluate(
-                                "() => typeof window.exportScoreTemplate === 'function'"
-                            )
-                        except Exception:
-                            has_export = False
-                        if has_export:
-                            download_future = page.wait_for_event("download", timeout=15000)
-                            await page.evaluate("() => window.exportScoreTemplate(true)")
-                            download = await download_future
-                            template_url = download.url
-                            await download.save_as(str(file_path))
-                            return {
-                                "status": "downloaded",
-                                "url": template_url,
-                                "path": str(file_path),
-                            }
-                        download_labels = ["下载模版", "下载模板", "下载最新评分", "Download the latest grade"]
-                        download = None
-                        for frame in page.frames:
-                            for label in download_labels:
-                                locator = frame.locator(f"a:has-text(\"{label}\")")
-                                if await locator.count():
-                                    download_future = page.wait_for_event("download", timeout=15000)
-                                    await locator.first.click()
-                                    download = await download_future
-                                    break
-                            if download:
-                                break
-                        if download:
-                            template_url = download.url
-                            await download.save_as(str(file_path))
-                            return {
-                                "status": "downloaded",
-                                "url": template_url,
-                                "path": str(file_path),
-                            }
-                    more_selectors = [
-                        "a.piyue_more",
-                        "a:has-text(\"更多\")",
-                        "a:has-text(\"More\")",
-                        "text=更多",
-                        "text=More",
-                    ]
-                    clicked_more = False
-                    for frame in page.frames:
-                        for selector in more_selectors:
-                            locator = frame.locator(selector)
-                            if await locator.count():
-                                await locator.first.hover()
-                                await page.wait_for_timeout(200)
-                                await locator.first.click()
-                                clicked_more = True
-                                break
-                        if clicked_more:
-                            break
-                    if clicked_more:
-                        await page.wait_for_timeout(300)
-                    import_selectors = [
-                        "a:has-text(\"导入成绩\")",
-                        "a:has-text(\"导入评分\")",
-                        "a:has-text(\"Import the score\")",
-                    ]
-                    clicked_import = False
-                    for frame in page.frames:
-                        for selector in import_selectors:
-                            locator = frame.locator(selector)
-                            if await locator.count():
-                                await locator.first.click()
-                                clicked_import = True
-                                break
-                        if clicked_import:
-                            break
-                    if clicked_import:
-                        await page.wait_for_timeout(300)
-
-                    download_labels = ["下载模版", "下载模板", "下载最新评分", "Download the latest grade"]
-                    download = None
-                    for frame in page.frames:
-                        for label in download_labels:
-                            locator = frame.locator(f"a:has-text(\"{label}\")")
-                            if await locator.count():
-                                download_future = page.wait_for_event("download", timeout=15000)
-                                await locator.first.click()
-                                download = await download_future
-                                break
-                        if download:
-                            break
-                    if download:
-                        template_url = download.url
-                        await download.save_as(str(file_path))
-                        return {
-                            "status": "downloaded",
-                            "url": template_url,
-                            "path": str(file_path),
-                        }
-                except Exception as exc:
-                    logging.warning("Template download via UI failed: %s", exc)
-                await page.wait_for_timeout(1500)
-                template_url = (
-                    client.get_captured_url("export-workscore")
-                    or client.get_captured_request_url("export-workscore")
-                )
-
-            if not template_url:
-                return {"status": "skipped", "url": None, "path": None}
-
-            ok = await client.download_file(template_url, str(file_path))
-            status = "downloaded" if ok else "failed"
+            await client.goto(grading_url)
+            # Give child frames time to load, without waiting for stalled assets indefinitely.
+            with suppress(PlaywrightTimeoutError):
+                await page.wait_for_load_state("load", timeout=5000)
+            url = await self._template_url(page, grading_url)
+            directory = Path("downloads") / "import_templates"
+            directory.mkdir(parents=True, exist_ok=True)
+            target = directory / f"{assignment_id}.xls"
+            if target.parent != directory:
+                raise ValueError("Invalid assignment ID")
+            with TemporaryDirectory(dir=directory) as staging:
+                path = Path(staging) / "template.xls"
+                if url:
+                    if not await client.download_file(url, str(path)):
+                        return {"status": "failed", "url": url, "path": None}
+                else:
+                    url = await self._download_template_ui(page, client, path)
+                    if not url:
+                        return {"status": "skipped", "url": None, "path": None}
+                with xlrd.open_workbook(str(path), on_demand=True) as workbook:
+                    if not workbook.nsheets or not workbook.sheet_by_index(0).nrows:
+                        raise ValueError("Empty template")
+                path.replace(target)
+            return {"status": "downloaded", "url": url, "path": str(target)}
+        except Exception as exc:
+            logging.warning("Template download failed (%s)", type(exc).__name__)
+            return {"status": "failed", "url": url, "path": None}
         finally:
-            await page.close()
-
-        return {"status": status, "url": template_url, "path": str(file_path) if ok else None}
+            with suppress(PlaywrightError):
+                await page.close()
 
     async def upload_import_template(
         self,
@@ -546,16 +549,47 @@ class HomeworkProcessor:
 
     @staticmethod
     def _objective_score(block):
-        node = block.select_one(
-            "[data-score], input[name='score' i], input[id^='score_'], .mark_score, .mark_num, "
-            ".score, .marking_score, .scoreNum, .markingScore, .stuScore"
-        )
-        if node:
-            value = node.get("data-score") or node.get("value") or node.get_text(strip=True)
-            match = re.search(r"-?\d+(?:\.\d+)?", value)
-        else:
-            match = re.search(r"(?:得分|实得)\s*[:：]?\s*(\d+(?:\.\d+)?)", block.get_text(" ", strip=True))
-        return float(match.group(match.lastindex or 0)) if match else None
+        # A selector list returns document order, so search inputs before their containers.
+        for node in block.select(
+            ".totalScore input, .mark_score input, input[id^='obj_score'], "
+            "input[name^='score' i], input[id^='score_']"
+        ):
+            if node.find_parent(class_="mark_judge"):
+                continue
+            for value in (node.get("value"), node.get("data-score")):
+                if value and re.fullmatch(r"-?\d+(?:\.\d+)?", value.strip()):
+                    return float(value)
+        # The edit controls can mention the maximum even when the earned score is blank.
+        if block.select_one(".mark_judge"):
+            block = deepcopy(block)
+            for node in block.select(".mark_judge"):
+                node.decompose()
+        for node in block.select(
+            "[data-score], .mark_score, .mark_num, .score, .marking_score, .scoreNum, .markingScore, .stuScore"
+        ):
+            value = node.get("data-score") or node.get("value") or node.get_text(" ", strip=True)
+            match = re.match(r"\s*(-?\d+(?:\.\d+)?)", value)
+            if match:
+                return float(match[1])
+        match = re.search(r"(?:得分|实得)\s*[:：]?\s*(-?\d+(?:\.\d+)?)", block.get_text(" ", strip=True))
+        return float(match[1]) if match else None
+
+    def _choice_answers(self, key):
+        key = deepcopy(key)
+        for node in key.select(".mark_score, .mark_judge, .totalScore"):
+            node.decompose()
+        reference = key.select_one("span.colorGreen, .mark_right, .rightAnswer, dl[id^='correctanswer_']")
+        if reference:
+            reference.extract()
+        student = key.select_one("span.colorDeep")
+        # Older layouts use labelled text containers without color classes.
+        for node in reversed(key.select("span, p, div, li")):
+            text = node.get_text(strip=True)
+            if not reference and re.match(r"^(?:正确答案|参考答案)[:：]", text):
+                reference = node.extract()
+            elif not student and re.match(r"^(?:学生答案|我的答案)[:：]", text):
+                student = node
+        return self._extract_content(student or key), reference
 
     def _parse_student_answers(self, html: str) -> List[Dict[str, Any]]:
         answers = []
@@ -573,9 +607,13 @@ class HomeworkProcessor:
             maximum = float(match[2]) if match else None
             dl = block.select_one('dl[id^="stuanswer_"]')
             correct = block.select_one('dl[id^="correctanswer_"], .mark_right, .rightAnswer')
-            choice = block.select_one(".mark_key .mark_answer, .mark_answer") or block.select_one(".mark_key")
+            choice = block.select_one(".mark_key") or block.select_one(".mark_answer")
             objective = kind in {"单选题", "多选题", "判断题", "单项选择题", "多项选择题"} or (not dl and bool(choice))
-            student_answer = self._extract_content((choice or dl) if objective else dl)
+            if objective and choice:
+                student_answer, reference = self._choice_answers(choice)
+                correct = reference or correct
+            else:
+                student_answer = self._extract_content(dl)
             qid = (block.get("data-question-id") or block.get("data-questionid") or block.get("questionid")
                    or block.get("data-qid") or (dl["id"].removeprefix("stuanswer_") if dl else None) or block.get("id"))
             if not qid:
@@ -584,11 +622,16 @@ class HomeworkProcessor:
                     qid = field.get("value") or field.get("data-question-id")
             if objective:
                 student_answer["objective_score"] = self._objective_score(block)
+                if not qid:
+                    score_input = block.select_one("input[id^='obj_score']")
+                    if score_input:
+                        qid = score_input["id"].removeprefix("obj_score") or None
             answers.append({
                 "question_id": qid, "question_type": kind, "max_score": maximum,
                 "is_objective": objective, "objective_score": student_answer.get("objective_score"),
                 "description": description, "student_answer": student_answer,
-                "correct_answer": correct.get_text(strip=True).removeprefix("参考答案：") if correct else "此题无参考答案",
+                "correct_answer": re.sub(r"^(?:正确答案|参考答案)\s*[:：]\s*", "", correct.get_text(strip=True))
+                if correct else "此题无参考答案",
             })
         return answers
 

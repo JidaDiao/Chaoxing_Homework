@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from playwright.async_api import BrowserContext, Page
+from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
 from core.browser import BrowserManager
 from crawler.auth.password import PasswordLoginStrategy
@@ -416,27 +417,41 @@ class ChaoxingClient:
             await browser.stop()
 
     async def _resolve_homework_list_url(self, client: CrawlerClient, course_url: str) -> Optional[str]:
-        await client.setup_response_capture(["mooc2-ans/work/list"])
-        await client.goto(course_url)
-        await client.page.wait_for_timeout(2000)
-
-        list_url = client.get_captured_url("mooc2-ans/work/list")
+        pattern = "mooc2-ans/work/list"
+        await client.setup_response_capture([pattern])
+        try:
+            await client.goto(course_url, wait_until="domcontentloaded", timeout=20000)
+        except (PlaywrightTimeoutError, asyncio.TimeoutError):
+            # A redirect may have loaded the tab even if navigation hasn't settled.
+            logging.warning("Course navigation timed out; checking the homework tab")
+        list_url = client.get_captured_url(pattern)
         if list_url:
             return list_url
         try:
-            await client.page.get_by_role("link", name="作业").click()
-            await client.page.wait_for_timeout(2000)
-        except Exception:
+            await client.page.get_by_role("link", name="作业").click(timeout=5000)
+        except (PlaywrightError, asyncio.TimeoutError):
             logging.warning("Failed to click homework tab; attempting iframe fallback")
 
-        iframe = await client.page.query_selector("iframe[name='frame_content-zy']")
-        if iframe:
-            iframe_src = await iframe.get_attribute("src")
-            if iframe_src:
-                if iframe_src.startswith("/"):
-                    return f"https://mooc2-ans.chaoxing.com{iframe_src}"
-                return iframe_src
-        return None
+        # A response can arrive during the click, before the iframe has a usable src.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while True:
+            list_url = client.get_captured_url(pattern)
+            if list_url:
+                return list_url
+            try:
+                iframe = await client.page.query_selector("iframe[name='frame_content-zy']")
+                src = await iframe.get_attribute("src") if iframe else None
+                if src and src.strip():
+                    candidate = urljoin("https://mooc2-ans.chaoxing.com/", src.strip())
+                    if urlparse(candidate).scheme in ("http", "https"):
+                        return client.get_captured_url(pattern) or candidate
+            except PlaywrightError:
+                if client.page.is_closed():
+                    raise
+            if loop.time() >= deadline:
+                return client.get_captured_url(pattern)
+            await asyncio.sleep(0.1)
 
     async def _parse_assignment_pages(
         self,
