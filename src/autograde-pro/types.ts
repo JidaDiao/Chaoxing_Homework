@@ -234,3 +234,122 @@ export interface PlagiarismReviewDetail {
   saved_decision?: PlagiarismReviewDecision | null;
   assignments: AssignmentPlagiarismComparison[];
 }
+
+export type TrendDays = 7 | 14 | 30;
+
+export interface DashboardMetricsSummary {
+  total_tasks: number;
+  running_tasks: number;
+  pending_tasks: number;
+  success_tasks: number;
+  failed_tasks: number;
+  crawled_assignments: number;
+  graded_assignments: number;
+  uploaded_assignments: number;
+  manual_review_assignments: number;
+}
+
+export interface DashboardDailyTrend {
+  date: string;
+  crawl_success: number;
+  crawl_failed: number;
+  grade_success: number;
+  grade_failed: number;
+  upload_success: number;
+  upload_failed: number;
+  total_success: number;
+  total_failed: number;
+}
+
+export interface DashboardMetrics {
+  days: number;
+  summary: DashboardMetricsSummary;
+  daily_trends: DashboardDailyTrend[];
+}
+
+export interface ScoreHistogramBucket {
+  bucket: string;
+  count: number;
+}
+
+export interface AssignmentScoreSummary {
+  scored_count: number;
+  total_students: number;
+  mean: number | null;
+  median: number | null;
+  max_score: number | null;
+  min_score: number | null;
+  manual_override_count: number;
+  manual_review_count: number;
+  histogram: ScoreHistogramBucket[];
+}
+
+export interface StudentScoreItem {
+  name: string;
+  student_id?: string | null;
+  original_score?: number | null;
+  normalized_score?: number | null;
+  manual_score?: number | null;
+  final_score?: number | null;
+  scoring_criteria?: string | null;
+  has_attachment: boolean;
+  needs_manual_review: boolean;
+  is_manual_override: boolean;
+  updated_at?: string | null;
+  anomalies: string[];
+}
+
+export interface AssignmentScoresResponse {
+  assignment_id: string;
+  assignment_title: string;
+  has_scores: boolean;
+  updated_at?: string | null;
+  summary: AssignmentScoreSummary;
+  students: StudentScoreItem[];
+}
+
+export interface ScoreOverride {
+  name: string;
+  score: number;
+  scoring_criteria?: string | null;
+  clear_manual_review?: boolean;
+}
+
+export interface StorageStats {
+  data_root_dir: string;
+  tasks_total_dirs: number;
+  empty_upload_dirs: number;
+  redundant_history_dirs: number;
+  protected_dirs: number;
+  image_cache_files: number;
+  image_cache_bytes: number;
+  image_cache_max_bytes: number;
+  image_cache_max_files: number;
+  tasks_total_bytes: number;
+  total_bytes: number;
+}
+
+export interface StorageCleanupRequest {
+  dry_run: boolean;
+  retention_days: number;
+  clean_empty_upload_dirs: boolean;
+  clean_image_cache: boolean;
+  clean_redundant_task_dirs: boolean;
+}
+
+export interface StorageCleanupItem {
+  category: string;
+  path: string;
+  bytes: number;
+}
+
+export interface StorageCleanupResult {
+  dry_run: boolean;
+  removed_empty_upload_dirs: number;
+  removed_image_cache_files: number;
+  removed_redundant_task_dirs: number;
+  protected_skipped_dirs: number;
+  reclaimed_bytes: number;
+  items: StorageCleanupItem[];
+  stats_after: StorageStats;
+}

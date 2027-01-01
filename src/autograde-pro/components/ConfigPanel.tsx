@@ -1,12 +1,12 @@
 
 import React, { useState, useEffect } from 'react';
 import { ConfigItem } from '../types';
-import { mockApi, UnauthorizedError } from '../services/mockApi';
+import { api, UnauthorizedError } from '../services/api';
 import { Button } from './ui/Button';
 
 interface ConfigPanelProps {
   configs: ConfigItem[];
-  onUpdate: () => void;
+  onUpdate: (configs: ConfigItem[]) => void;
 }
 
 // Keys categorized for LLM view
@@ -110,7 +110,7 @@ const isSecret = (config: ConfigItem) =>
 
 const maskSecrets = (configs: ConfigItem[]) => configs.map(config => {
   if (!isSecret(config)) return config;
-  const configured = config.configured || Boolean(config.value);
+  const configured = config.configured ?? Boolean(config.value);
   return { ...config, configured, value: configured ? SECRET_MASK : '' };
 });
 
@@ -131,8 +131,11 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
     { key: 'Grading', label: '评分策略' },
     { key: 'Crawler', label: '爬虫设置' },
     { key: 'Network', label: '网络代理' },
+    { key: 'Storage', label: '存储密钥' },
+    { key: 'Retention', label: '保留策略密钥' },
   ] satisfies { key: ConfigItem['group']; label: string }[];
-  const visibleGroups = groups.filter(group => !HIDDEN_GROUPS.has(group.key));
+  const visibleGroups = groups.filter(group => !HIDDEN_GROUPS.has(group.key)
+    || localConfigs.some(c => c.group === group.key && isSecret(c)));
 
   useEffect(() => {
     if (!visibleGroups.find(group => group.key === activeGroup)) {
@@ -144,10 +147,19 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
     if (isSaving) return;
     setIsSaving(true);
     try {
-      await mockApi.updateConfigs(localConfigs);
-      setLocalConfigs(maskSecrets(localConfigs));
-      onUpdate();
-      alert('配置已保存');
+      // An untouched empty field must not clear a key set in another session.
+      await api.updateConfigs(localConfigs.map(c =>
+        isSecret(c) && !isConfigChanged(c) ? { ...c, value: SECRET_MASK } : c
+      ));
+      // Never retry a successful write just because the subsequent read failed.
+      const saved = maskSecrets(localConfigs.map(c => isSecret(c) ? { ...c, configured: Boolean(c.value) } : c));
+      onUpdate(saved);
+      try {
+        onUpdate(await api.getConfigs());
+        alert('配置已保存');
+      } catch (e) {
+        if (!(e instanceof UnauthorizedError)) alert('配置已保存，状态刷新失败，请重新加载页面。');
+      }
     } catch (e) {
       if (!(e instanceof UnauthorizedError)) alert('保存失败，请重试');
     } finally {
@@ -170,29 +182,42 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
     return config.key.toLowerCase().includes(normalizedQuery) || config.description.toLowerCase().includes(normalizedQuery);
   };
   const matchesVisibility = (config: ConfigItem) => {
+    if (!isSecret(config) && (HIDDEN_GROUPS.has(config.group) || HIDDEN_CONFIG_KEYS.has(config.key))) return false;
     if (!matchesQuery(config)) return false;
     if (showChangedOnly && !isConfigChanged(config)) return false;
     return true;
   };
   const totalChanged = localConfigs.filter(isConfigChanged).length;
+  const clearingKeys = localConfigs.filter(c => isSecret(c) && c.configured && c.value === '').map(c => c.key);
 
-  const renderSecret = (config: ConfigItem) => (
-    <div className="space-y-1">
-      <input
-        type="password"
-        aria-label={config.description || config.key}
-        aria-describedby={`secret-${config.key}`}
-        autoComplete="new-password"
-        className="w-full dv-input rounded-md px-3 py-2 text-sm font-mono bg-white border border-slate-200 text-slate-700 focus-ring"
-        placeholder={config.configured ? SECRET_MASK : '请输入新值'}
-        value={config.value === SECRET_MASK ? '' : config.value}
-        onChange={e => handleChange(config.key, e.target.value || (config.configured ? SECRET_MASK : ''))}
-      />
-      <p id={`secret-${config.key}`} className="text-xs text-slate-600">
-        {config.configured ? '已配置（留空掩码不覆盖）' : '未配置'}
-      </p>
-    </div>
-  );
+  const renderSecret = (config: ConfigItem) => {
+    // Erasing a typed replacement restores the mask. Only the explicit action sets an empty string.
+    const clearing = config.configured && config.value === '';
+    return (
+      <div className="space-y-1">
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="password"
+            aria-label={config.description || config.key}
+            aria-describedby={`secret-${config.key}`}
+            autoComplete="new-password"
+            className="flex-1 min-w-0 dv-input rounded-md px-3 py-2 text-sm font-mono focus-ring"
+            disabled={clearing}
+            placeholder={clearing ? '待清空' : config.configured ? SECRET_MASK : '请输入新值'}
+            value={config.value === SECRET_MASK ? '' : config.value}
+            onChange={e => handleChange(config.key, e.target.value || (config.configured ? SECRET_MASK : ''))}
+          />
+          {config.configured && <Button size="sm" variant={clearing ? 'secondary' : 'danger'}
+            onClick={() => handleChange(config.key, clearing ? SECRET_MASK : '')}>
+            {clearing ? '撤销' : '清空密钥'}
+          </Button>}
+        </div>
+        <p id={`secret-${config.key}`} role="status" className={clearing ? 'text-xs text-rose-700' : 'text-xs text-muted'}>
+          {clearing ? '待清空，保存后将删除已存密钥。' : config.configured ? '已配置（留空保留原值）' : '未配置'}
+        </p>
+      </div>
+    );
+  };
 
   const renderSwitch = (config: ConfigItem) => (
     <div className="flex items-center gap-3 h-[38px]">
@@ -314,7 +339,7 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
 
   // Specialized Renderer for LLM Group
   const renderLLMGroup = () => {
-    const llmConfigs = localConfigs.filter(c => c.group === 'LLM' && !HIDDEN_CONFIG_KEYS.has(c.key) && matchesVisibility(c));
+    const llmConfigs = localConfigs.filter(c => c.group === 'LLM' && matchesVisibility(c));
     
     // Split configs
     const prompts = llmConfigs.filter(c => LLM_PROMPT_KEYS.includes(c.key));
@@ -368,17 +393,17 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
   // Generic Renderer for other groups
   const renderGenericGroup = () => {
       const filteredConfigs = localConfigs.filter(
-        c => c.group === activeGroup && !HIDDEN_CONFIG_KEYS.has(c.key) && matchesVisibility(c)
+        c => c.group === activeGroup && matchesVisibility(c)
       );
       return (
         <div className="grid grid-cols-12 gap-6 items-start max-w-4xl">
             {filteredConfigs.map(config => (
                 <div key={config.key} className="col-span-12 grid grid-cols-12 gap-6 items-start">
-                   <div className="col-span-4 pt-1">
+                   <div className="col-span-12 md:col-span-4 pt-1">
                      <label className="text-sm font-medium text-slate-700 block">{config.description}</label>
                      <div className="text-[10px] text-slate-500 font-mono mt-1 bg-slate-100 inline-block px-1.5 py-0.5 rounded border border-slate-200">{config.key}</div>
                    </div>
-                   <div className="col-span-8">
+                   <div className="col-span-12 md:col-span-8">
                        {isSecret(config) ? renderSecret(config) : config.type === 'bool' ? renderSwitch(config) : config.type === 'list' ? (
                             <textarea
                                 className="w-full dv-input rounded-md px-3 py-2 text-sm font-mono min-h-[120px] bg-white border border-slate-200 text-slate-700 focus-ring"
@@ -401,10 +426,10 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
   }
 
   return (
-    <div className="flex h-full">
+    <div className="flex flex-col md:flex-row h-full">
       {/* Sidebar - Settings specific */}
-      <div className="w-56 bg-slate-50 border-r border-slate-200 py-6 flex flex-col">
-        <div className="px-6 mb-4 text-[10px] font-bold text-slate-500 uppercase tracking-widest">配置分组</div>
+      <div className="md:w-56 bg-slate-50 border-r border-slate-200 md:py-6 flex md:flex-col overflow-x-auto shrink-0 whitespace-nowrap">
+        <div className="hidden md:block px-6 mb-4 text-[10px] font-bold text-slate-500 uppercase tracking-widest">配置分组</div>
         {visibleGroups.map(g => (
           <button
             key={g.key}
@@ -422,12 +447,13 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
 
       {/* Form Content */}
       <div className="flex-1 overflow-y-auto bg-white flex flex-col">
-        <div className="px-8 py-5 border-b border-slate-200 bg-slate-50">
+        <div className="px-4 md:px-8 py-5 border-b border-slate-200 bg-slate-50">
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
             <div>
               <h2 className="text-lg font-bold text-slate-900">{visibleGroups.find(g => g.key === activeGroup)?.label}</h2>
               <div className="text-xs text-slate-500 mt-1">
                 已修改 <span className="font-mono text-slate-700">{totalChanged}</span> 项
+                {clearingKeys.length > 0 && <p className="text-rose-700 mt-1 break-all">保存时将清空 {clearingKeys.join('、')}</p>}
               </div>
             </div>
             <div className="flex flex-wrap gap-2 items-center">
@@ -457,7 +483,7 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
           </div>
         </div>
 
-        <fieldset disabled={isSaving} className="p-8 min-w-0">
+        <fieldset disabled={isSaving} className="p-4 md:p-8 min-w-0">
            {activeGroup === 'LLM' ? renderLLMGroup() : renderGenericGroup()}
         </fieldset>
       </div>

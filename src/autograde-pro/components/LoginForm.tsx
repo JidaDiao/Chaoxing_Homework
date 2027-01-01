@@ -1,6 +1,6 @@
 
 import React, { useState } from 'react';
-import { mockApi, UnauthorizedError } from '../services/mockApi';
+import { api, UnauthorizedError } from '../services/api';
 import { Button } from './ui/Button';
 import { MascotLogo } from './ui/MascotLogo';
 
@@ -25,7 +25,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({ notice, onLoginSuccess }) 
     setIsLoading(true);
     setError('');
     try {
-      await mockApi.login(username.trim(), password);
+      await api.login(username.trim(), password);
       onLoginSuccess();
     } catch (err) {
       setError(err instanceof UnauthorizedError

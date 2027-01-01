@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useRef } from 'react';
-import { mockApi } from '../services/mockApi';
+import { api } from '../services/api';
 import { ChaoxingCourse, ChaoxingClass, ChaoxingAssignment, ChaoxingRefreshStatus, CrawlJob, CrawlItem } from '../types';
 import { Button } from './ui/Button';
 import { ProgressBar } from './ui/ProgressBar';
@@ -19,7 +19,7 @@ export const CourseCrawlView: React.FC = () => {
 
   const checkSession = async () => {
       try {
-          await mockApi.cxGetCourses();
+          await api.cxGetCourses();
           setLoginState('logged_in');
       } catch (e) {
           setLoginState('logged_out');
@@ -32,7 +32,7 @@ export const CourseCrawlView: React.FC = () => {
 
   const handleLogout = async () => {
       try {
-          await mockApi.cxLogout();
+          await api.cxLogout();
       } finally {
           setLoginState('logged_out');
       }
@@ -116,7 +116,7 @@ const LoginForm: React.FC<{onLogin: () => void}> = ({ onLogin }) => {
     setLoading(true);
     setError('');
     try {
-      await mockApi.cxLoginPassword(username, password);
+      await api.cxLoginPassword(username, password);
       onLogin();
     } catch (err: any) {
       setError(err.message || '登录失败');
@@ -128,7 +128,7 @@ const LoginForm: React.FC<{onLogin: () => void}> = ({ onLogin }) => {
   const loadQr = async () => {
     setLoading(true);
     try {
-      const res = await mockApi.cxGetQRCode();
+      const res = await api.cxGetQRCode();
       const src = res.image_base64.startsWith('data:') ? res.image_base64 : `data:image/png;base64,${res.image_base64}`;
       setQrImage(src);
       setQrStatus('pending');
@@ -144,7 +144,7 @@ const LoginForm: React.FC<{onLogin: () => void}> = ({ onLogin }) => {
     if (timerRef.current) clearInterval(timerRef.current);
     timerRef.current = setInterval(async () => {
       try {
-        const res = await mockApi.cxCheckQRCode(qid);
+        const res = await api.cxCheckQRCode(qid);
         setQrStatus(res.status as any); 
         if (res.status === 'confirmed' || res.status === 'active') { 
           clearInterval(timerRef.current);
@@ -234,7 +234,7 @@ const CrawlJobItem: React.FC<{ job: CrawlJob; isSelected: boolean; onClick: () =
             }
             if (job.status !== 'running') return;
             try {
-                const res = await mockApi.cxGetCrawlJobProgress(job.id);
+                const res = await api.cxGetCrawlJobProgress(job.id);
                 setProgress(res.percent);
             } catch (e) {
                 // ignore
@@ -287,7 +287,7 @@ const CrawlJobList: React.FC = () => {
     const [jobItems, setJobItems] = useState<CrawlItem[]>([]);
     
     useEffect(() => {
-        const fetchJobs = () => mockApi.cxGetCrawlJobs().then(setJobs).catch(() => {});
+        const fetchJobs = () => api.cxGetCrawlJobs().then(setJobs).catch(() => {});
         fetchJobs();
         const interval = setInterval(fetchJobs, 5000);
         return () => clearInterval(interval);
@@ -296,7 +296,7 @@ const CrawlJobList: React.FC = () => {
     useEffect(() => {
         if (selectedJobId) {
             setJobItems([]);
-            mockApi.cxGetCrawlJobItems(selectedJobId).then(setJobItems).catch(() => {});
+            api.cxGetCrawlJobItems(selectedJobId).then(setJobItems).catch(() => {});
         }
     }, [selectedJobId]);
 
@@ -408,7 +408,7 @@ const DataSelector: React.FC<{
   const isAllAssignmentsSelected = assignments.length > 0 && selectedAssignmentsInView.length === assignments.length;
 
   useEffect(() => {
-    mockApi.cxGetCourses().then(setCourses).catch(console.error);
+    api.cxGetCourses().then(setCourses).catch(console.error);
   }, []);
 
   useEffect(() => {
@@ -426,7 +426,7 @@ const DataSelector: React.FC<{
        const requestedCourseId = activeCourseId;
        setClasses([]);
        setActiveClassId('');
-       mockApi.cxGetClasses(requestedCourseId).then((data) => {
+       api.cxGetClasses(requestedCourseId).then((data) => {
          if (!cancelled && requestedCourseId === activeCourseId) {
            setClasses(data);
          }
@@ -444,7 +444,7 @@ const DataSelector: React.FC<{
     if (activeClassId) {
       const requestedClassId = activeClassId;
       setAssignments([]);
-      mockApi.cxGetAssignments(requestedClassId).then((data) => {
+      api.cxGetAssignments(requestedClassId).then((data) => {
         if (!cancelled && requestedClassId === activeClassId) {
           setAssignments(data);
         }
@@ -459,7 +459,7 @@ const DataSelector: React.FC<{
 
   const handleStartCrawl = async () => {
     try {
-       await mockApi.cxCreateCrawlJob({
+       await api.cxCreateCrawlJob({
          course_ids: [],
          class_ids: [],
          assignment_ids: Array.from(selectedAssignmentIds)
@@ -477,7 +477,7 @@ const DataSelector: React.FC<{
     }
     const [assignmentId] = Array.from(selectedAssignmentIds) as string[];
     try {
-      await mockApi.createTask('grade', assignmentId);
+      await api.createTask('grade', assignmentId);
       alert('批改任务已创建，请切换至【任务管理】查看进度');
     } catch (e: any) {
       alert(e.message || '创建失败');
@@ -490,7 +490,7 @@ const DataSelector: React.FC<{
     }
     setRefreshing(true);
     try {
-      const started = await mockApi.cxRefreshChaoxing();
+      const started = await api.cxRefreshChaoxing();
       if (started.status !== 'running') {
         await finishRefresh(started);
         return;
@@ -498,7 +498,7 @@ const DataSelector: React.FC<{
       if (!refreshTimerRef.current) {
         refreshTimerRef.current = window.setInterval(async () => {
           try {
-            const state = await mockApi.cxGetRefreshStatus();
+            const state = await api.cxGetRefreshStatus();
             if (state.status !== 'running') {
               await finishRefresh(state);
             }
@@ -529,7 +529,7 @@ const DataSelector: React.FC<{
     setSelectedAssignmentIds(new Set<string>());
     setClasses([]);
     setAssignments([]);
-    const latestCourses = await mockApi.cxGetCourses();
+    const latestCourses = await api.cxGetCourses();
     setCourses(latestCourses);
     const errorHint = result.errors && result.errors.length
       ? `\n${result.errors.join('\n')}`

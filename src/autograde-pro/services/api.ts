@@ -1,6 +1,11 @@
 
 import { CurrentUser, ConfigItem, Task, LogMessage, ChaoxingCourse, ChaoxingClass, ChaoxingAssignment, ChaoxingRefreshStatus, TaskResult, CrawlJob, CrawlJobRequest, CrawlItem, TaskProgress, DataStudentSummary, DataStudentDetail, PlagiarismPenalty, PlagiarismReviewDecision, PlagiarismReviewResponse, PlagiarismReviewListItem, PlagiarismReviewDetail } from '../types';
 
+import type {
+  AssignmentScoresResponse, DashboardMetrics, ScoreOverride, StorageCleanupRequest,
+  StorageCleanupResult, StorageStats, TrendDays,
+} from '../types';
+
 // Configuration
 // 运行时注入优先，便于同一份前端产物部署到不同后端地址。
 const runtimeApiBase = (window as typeof window & { __API_BASE__?: string }).__API_BASE__;
@@ -56,7 +61,9 @@ const request = async (path: string, init: RequestInit = {}) => {
 const handleResponse = async (res: Response) => {
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || err.message || `API 错误: ${res.status}`);
+    if (res.status === 403) throw new Error('权限不足，请联系管理员。');
+    const detail = Array.isArray(err.detail) ? err.detail.map((item: { msg: string }) => item.msg).join('、') : err.detail;
+    throw new Error(detail || err.message || `API 错误: ${res.status}`);
   }
   return res.json();
 };
@@ -72,7 +79,7 @@ const flattenConfigGroups = (data: unknown): ConfigItem[] => {
   return Object.values(groups).flat();
 };
 
-export const mockApi = {
+export const api = {
   // --- Auth ---
   setUnauthorizedHandler: (handler?: () => void) => {
     unauthorizedHandler = handler;
@@ -142,6 +149,25 @@ export const mockApi = {
       ]),
     }).then(handleResponse);
   },
+
+  getDashboardMetrics: (days: TrendDays, signal?: AbortSignal): Promise<DashboardMetrics> =>
+    request(`/dashboard/metrics?days=${days}`, { signal, cache: 'no-store' }).then(handleResponse),
+
+  getAssignmentScores: (id: string, signal?: AbortSignal): Promise<AssignmentScoresResponse> =>
+    request(`/assignments/${encodeURIComponent(id)}/scores`, { signal, cache: 'no-store' }).then(handleResponse),
+
+  updateAssignmentScores: (id: string, overrides: ScoreOverride[]): Promise<AssignmentScoresResponse> =>
+    request(`/assignments/${encodeURIComponent(id)}/scores`, {
+      method: 'PUT', body: JSON.stringify({ overrides }),
+    }).then(handleResponse),
+
+  getStorageStats: (signal?: AbortSignal): Promise<StorageStats> =>
+    request('/storage/stats', { signal, cache: 'no-store' }).then(handleResponse),
+
+  cleanupStorage: (options: StorageCleanupRequest): Promise<StorageCleanupResult> =>
+    request('/storage/cleanup', {
+      method: 'POST', body: JSON.stringify(options),
+    }).then(handleResponse),
 
   // --- Tasks ---
   getTasks: async (options?: { skip?: number; limit?: number }): Promise<Task[]> => {

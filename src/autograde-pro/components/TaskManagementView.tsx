@@ -3,7 +3,7 @@ import React, { useState, useEffect } from 'react';
 import { Task, TaskProgress, TaskResult } from '../types';
 import { TaskList } from './TaskList';
 import { Button } from './ui/Button';
-import { mockApi } from '../services/mockApi';
+import { api } from '../services/api';
 import { formatLocalTime } from '../utils/time';
 import { ProgressBar } from './ui/ProgressBar';
 
@@ -76,12 +76,12 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     if (selectedTask.type !== 'grade' || selectedTask.status !== 'success') {
       return;
     }
-    mockApi.getTaskResults(selectedTask.id).then(setTaskResult).catch(() => {});
+    api.getTaskResults(selectedTask.id).then(setTaskResult).catch(() => {});
   }, [selectedTask?.id, selectedTask?.status, selectedTask?.type]);
 
   const handleResume = async (id: string) => {
       try {
-          await mockApi.resumeTask(id);
+          await api.resumeTask(id);
           alert('任务已恢复');
       } catch (e: any) {
           alert('恢复失败: ' + e.message);
@@ -90,7 +90,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   
   const handleRetry = async (id: string) => {
       try {
-          await mockApi.retryTask(id);
+          await api.retryTask(id);
           alert('重试任务已创建');
       } catch (e: any) {
           alert('重试失败: ' + e.message);
@@ -98,11 +98,11 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   };
 
   const handleDownloadResults = (id: string) => {
-      mockApi.downloadTaskResults(id).catch(e => alert(e.message));
+      api.downloadTaskResults(id).catch(e => alert(e.message));
   };
   
   const handleDownloadLogs = (id: string) => {
-      mockApi.downloadTaskLogs(id).catch(e => alert(e.message));
+      api.downloadTaskLogs(id).catch(e => alert(e.message));
   };
   
   const filterLabels = {

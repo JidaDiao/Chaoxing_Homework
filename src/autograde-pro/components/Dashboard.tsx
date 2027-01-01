@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { ConfigItem, CurrentUser, Task, TaskProgress } from '../types';
-import { mockApi } from '../services/mockApi';
+import { api } from '../services/api';
 import { ConfigPanel } from './ConfigPanel';
 import { TaskList } from './TaskList';
 import { LogViewer } from './LogViewer';
@@ -15,50 +15,7 @@ import { Button } from './ui/Button';
 import { MascotLogo } from './ui/MascotLogo';
 import { parseServerTime } from '../utils/time';
 
-// 模拟SVG图表组件
-const TrendChart = () => (
-  <div className="w-full h-full relative overflow-hidden">
-    {/* 网格线 */}
-    <div className="absolute inset-0 flex flex-col justify-between text-[10px] text-slate-400 font-mono py-4">
-      <div className="w-full border-t border-slate-200 relative"><span className="absolute -top-3 left-0">100%</span></div>
-      <div className="w-full border-t border-slate-200 relative"><span className="absolute -top-3 left-0">75%</span></div>
-      <div className="w-full border-t border-slate-200 relative"><span className="absolute -top-3 left-0">50%</span></div>
-      <div className="w-full border-t border-slate-200 relative"><span className="absolute -top-3 left-0">25%</span></div>
-      <div className="w-full border-t border-slate-200 relative"><span className="absolute -top-3 left-0">0%</span></div>
-    </div>
-    
-    {/* 曲线 */}
-    <svg className="absolute inset-0 w-full h-full" preserveAspectRatio="none">
-      <defs>
-        <linearGradient id="chartGradient" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#1E40AF" stopOpacity="0.2"/>
-          <stop offset="100%" stopColor="#1E40AF" stopOpacity="0"/>
-        </linearGradient>
-      </defs>
-      <path 
-        d="M0 250 C 100 240, 200 200, 300 150 S 500 100, 600 120 S 800 80, 900 60 S 1100 150, 1200 180 L 1200 300 L 0 300 Z" 
-        fill="url(#chartGradient)" 
-      />
-      <path 
-        d="M0 250 C 100 240, 200 200, 300 150 S 500 100, 600 120 S 800 80, 900 60 S 1100 150, 1200 180" 
-        fill="none" 
-        stroke="#1E40AF" 
-        strokeWidth="3" 
-      />
-    </svg>
-    
-    {/* X轴标签 */}
-    <div className="absolute bottom-0 w-full flex justify-between text-[10px] text-slate-500 font-mono px-4">
-      <span>周一</span>
-      <span>周二</span>
-      <span>周三</span>
-      <span>周四</span>
-      <span>周五</span>
-      <span>周六</span>
-      <span>周日</span>
-    </div>
-  </div>
-);
+import { DashboardTrendChart } from './DashboardTrendChart';
 
 interface DashboardProps {
   user: CurrentUser;
@@ -73,7 +30,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   const [taskHistoryHasMore, setTaskHistoryHasMore] = useState(true);
   const [taskHistoryLoading, setTaskHistoryLoading] = useState(false);
   const [progressMap, setProgressMap] = useState<Record<string, TaskProgress>>({});
-  const [activeView, setActiveView] = useState<'monitor' | 'crawl' | 'grade' | 'appeals' | 'tasks' | 'config' | 'logs' | 'data'>('monitor');
+  const [activeView, changeView] = useState<'monitor' | 'crawl' | 'grade' | 'appeals' | 'tasks' | 'config' | 'logs' | 'data'>('monitor');
+  const [editState, setEditState] = useState<'clean' | 'dirty' | 'saving'>('clean');
+  const canLeave = () => editState === 'clean' || (editState === 'dirty' && window.confirm('放弃未保存的成绩调整？'));
+  const setActiveView = (next: typeof activeView) => {
+    if (next !== activeView && canLeave()) {
+      setEditState('clean');
+      changeView(next);
+    }
+  };
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [commandQuery, setCommandQuery] = useState('');
   const [commandStatus, setCommandStatus] = useState<'all' | 'running' | 'pending' | 'success' | 'failed'>('all');
@@ -84,7 +49,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   // Data Fetching
   const fetchData = async () => {
     try {
-      const [c, t] = await Promise.all([mockApi.getConfigs(), mockApi.getTasks()]);
+      const [c, t] = await Promise.all([api.getConfigs(), api.getTasks()]);
       setDashboardError(null);
       setConfigs(c);
       setTasks(t);
@@ -117,7 +82,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     setTaskHistoryLoading(true);
     const skip = reset ? 0 : taskHistorySkip;
     try {
-      const page = await mockApi.getTasks({ skip, limit: taskHistoryPageSize });
+      const page = await api.getTasks({ skip, limit: taskHistoryPageSize });
       if (reset) {
         setTaskHistory(page);
         setTaskHistorySkip(page.length);
@@ -141,7 +106,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
   const refreshTaskHistory = async () => {
     try {
-      const page = await mockApi.getTasks({ skip: 0, limit: taskHistoryPageSize });
+      const page = await api.getTasks({ skip: 0, limit: taskHistoryPageSize });
       setTaskHistory(prev => mergeTaskHistory(prev, page));
       if (taskHistorySkip === 0 && taskHistory.length === 0) {
         setTaskHistorySkip(page.length);
@@ -165,7 +130,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     const progressEntries = await Promise.all(
       runningTasks.map(async (task) => {
         try {
-          const progress = await mockApi.getTaskProgress(task.id);
+          const progress = await api.getTaskProgress(task.id);
           return [task.id, progress] as const;
         } catch {
           return [task.id, undefined] as const;
@@ -189,7 +154,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       fetchData();
       const interval = setInterval(async () => {
         try {
-          const t = await mockApi.getTasks();
+          const t = await api.getTasks();
           setDashboardError(null);
           setTasks(t);
           await fetchProgress(t);
@@ -221,7 +186,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   }, [activeView, commandQuery, commandStatus, commandType, tasks]);
 
   const handleStopTask = async (id: string) => {
-    await mockApi.stopTask(id);
+    await api.stopTask(id);
     fetchData();
     refreshTaskHistory();
   };
@@ -229,7 +194,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   const handleDeleteTask = async (id: string) => {
     if (!confirm('确定要删除该任务记录吗？')) return;
     try {
-      await mockApi.deleteTask(id);
+      await api.deleteTask(id);
       if (activeTaskId === id) {
         setActiveTaskId(null);
       }
@@ -255,10 +220,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     failed: commandBaseTasks.filter(task => task.status === 'failed'),
   };
 
-  // Metrics Calculation
-  const runningCount = tasks.filter(t => t.status === 'running').length;
-  const successCount = tasks.filter(t => t.status === 'success').length;
-  const failedCount = tasks.filter(t => t.status === 'failed').length;
   const monitorFocusTask = commandFilteredTasks.find(task => task.id === activeTaskId)
     || commandFilteredTasks.find(task => task.status === 'running')
     || commandFilteredTasks[0]
@@ -267,7 +228,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     ? monitorFocusTask.id
     : commandFilteredTasks.find(task => task.status === 'running')?.id || null;
 
-  const viewLabels: Record<string, string> = {
+  const viewLabels: Record<typeof activeView, string> = {
       monitor: '仪表盘',
       crawl: '课程爬取',
       grade: '作业批改',
@@ -354,10 +315,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
         {/* Top Header */}
         <header className="h-16 flex items-center justify-between px-4 md:px-6 border-b border-slate-200 bg-white">
            <div className="flex items-center gap-3 min-w-0">
-              <div className="lg:hidden w-8 h-8 rounded-lg border border-blue-100 bg-blue-50 flex items-center justify-center shrink-0">
-                <MascotLogo className="w-4 h-4 text-blue-700" />
-              </div>
-              <div className="flex items-center gap-2 text-sm min-w-0">
+              <select aria-label="页面导航" className="lg:hidden dv-input rounded px-2 h-11 text-sm min-w-0" value={activeView}
+                onChange={e => setActiveView(e.target.value as typeof activeView)}>
+                {Object.entries(viewLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              </select>
+              <div className="hidden lg:flex items-center gap-2 text-sm min-w-0">
               <span className="text-slate-500">AutoGrade</span>
               <span className="text-slate-400">/</span>
               <span className="text-slate-900 font-semibold truncate">{viewLabels[activeView]}</span>
@@ -368,7 +330,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
              <span className="max-w-[28vw] truncate text-sm text-slate-700" title={user.username}>
                {user.auth_disabled ? '本机免登' : user.username}
              </span>
-             <Button size="sm" variant="secondary" onClick={onLogout}>退出登录</Button>
+             <Button size="sm" variant="secondary" disabled={editState === 'saving'} onClick={() => canLeave() && onLogout()}>退出登录</Button>
            </div>
         </header>
 
@@ -439,61 +401,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   </div>
                 </div>
 
-                {/* Metrics Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 md:gap-6">
-                   <MetricCard 
-                      icon={<path d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/>} 
-                      label="已完成批改" 
-                      value={successCount.toString()} 
-                      sub={<span className="text-emerald-600 text-xs">任务完成率 {(successCount / (tasks.length || 1) * 100).toFixed(0)}%</span>} 
-                    />
-                   <MetricCard 
-                      icon={<path d="M13 10V3L4 14h7v7l9-11h-7z"/>} 
-                      label="正在运行" 
-                      value={runningCount.toString()} 
-                      sub={<span className="text-blue-600 text-xs">当前并发处理</span>} 
-                   />
-                   <MetricCard 
-                      icon={<path d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>} 
-                      label="异常任务" 
-                      value={failedCount.toString()} 
-                      sub={<span className="text-rose-600 text-xs">需人工介入</span>} 
-                   />
-                   <MetricCard 
-                      icon={<path d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"/>} 
-                      label="数据存储" 
-                      value="2.4 GB" 
-                      sub={<span className="text-slate-500 text-xs">剩余空间 85%</span>} 
-                   />
-                </div>
-
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 md:gap-6 xl:min-h-[420px]">
-                   {/* Left: Task Throughput */}
-                   <div className="xl:col-span-9 gb-card p-6 flex flex-col relative overflow-hidden">
-                      <div className="flex justify-between items-center mb-6">
-                         <h3 className="font-bold text-slate-900 flex items-center gap-2">
-                             <span className="w-1 h-4 bg-blue-600 rounded-sm"></span>
-                             作业处理吞吐量
-                         </h3>
-                      </div>
-                      <div className="flex-1 w-full">
-                         <TrendChart />
-                      </div>
-                   </div>
-
-                   {/* Right: Environment Status */}
-                   <div className="xl:col-span-3 flex flex-col gap-4 md:gap-6">
-                      <div className="gb-card p-5 flex-1 flex flex-col">
-                         <div className="flex items-center gap-2 mb-4">
-                            <h3 className="font-bold text-slate-900 text-sm">服务状态</h3>
-                         </div>
-                         <div className="space-y-4 flex-1">
-                            <MonitorRow label="Crawler Node" badge="就绪" color="emerald" />
-                            <MonitorRow label="LLM Backend" value="Responses" />
-                            <MonitorRow label="Context Mode" value="Shared" />
-                            <MonitorRow label="Proxy Latency" value={<span className="text-emerald-600">45ms</span>} />
-                         </div>
-                      </div>
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 md:gap-6">
+                   <DashboardTrendChart />
+                   <div className="xl:col-span-3">
                       <div className="gb-card p-5">
                         <div className="text-xs text-slate-500 font-semibold">任务流引导</div>
                         <div className="mt-4 space-y-3 text-sm">
@@ -547,7 +457,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
            ) : activeView === 'crawl' ? (
               <CourseCrawlView />
            ) : activeView === 'grade' ? (
-              <GradeHomeworkView />
+              <GradeHomeworkView onEditState={setEditState} />
            ) : activeView === 'appeals' ? (
               <PlagiarismReviewAuditView />
            ) : activeView === 'tasks' ? (
@@ -565,7 +475,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
               />
            ) : activeView === 'config' ? (
              <div className="gb-card max-w-6xl mx-auto h-full overflow-hidden">
-               <ConfigPanel configs={configs} onUpdate={fetchData} />
+               <ConfigPanel configs={configs} onUpdate={setConfigs} />
              </div>
            ) : activeView === 'data' ? (
               <DataBrowserView />
@@ -605,47 +515,6 @@ const NavItem = ({active, icon, label, onClick}: {active: boolean, icon: React.R
     {label}
   </button>
 );
-
-const MetricCard = ({icon, label, value, sub}: {icon: React.ReactNode, label: string, value: string, sub: React.ReactNode}) => (
-  <div className="gb-card p-5 flex flex-col justify-between h-[130px] relative overflow-hidden group hover:border-blue-200 transition-colors anim-fade-up">
-    <div className="absolute top-0 right-0 p-4 opacity-[0.04] group-hover:opacity-[0.08] transition-opacity scale-150">
-       <svg className="w-20 h-20" fill="currentColor" viewBox="0 0 24 24">{icon}</svg>
-    </div>
-    <div className="flex items-start gap-4 z-10">
-       <div className="p-2.5 rounded-lg bg-blue-50 text-blue-600 border border-blue-100">
-         <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>{icon}</svg>
-       </div>
-       <div>
-          <div className="text-slate-500 text-xs font-medium uppercase tracking-wider mb-0.5">{label}</div>
-       </div>
-    </div>
-    <div className="z-10 pl-1">
-       <div className="text-2xl font-bold text-slate-900 tracking-tight font-mono">{value}</div>
-       <div className="mt-1 opacity-80">{sub}</div>
-    </div>
-  </div>
-);
-
-const MonitorRow = ({label, value, badge, color='emerald'}: {label: string, value?: React.ReactNode, badge?: string, color?: string}) => {
-  const badgeStyles: Record<string, string> = {
-    emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-    blue: 'bg-blue-50 text-blue-700 border-blue-200',
-    amber: 'bg-amber-50 text-amber-700 border-amber-200',
-  };
-  const badgeClass = badgeStyles[color] || badgeStyles.emerald;
-  return (
-    <div className="flex justify-between items-center p-3 bg-slate-50 rounded border border-slate-200">
-      <span className="text-slate-500 text-xs font-medium">{label}</span>
-      {badge ? (
-        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${badgeClass}`}>
-          {badge}
-        </span>
-      ) : (
-        <span className="text-slate-900 text-sm font-bold font-mono">{value}</span>
-      )}
-    </div>
-  );
-};
 
 const FlowRow = ({ step, title, detail }: { step: string; title: string; detail: string }) => (
   <div className="flex items-start gap-3">

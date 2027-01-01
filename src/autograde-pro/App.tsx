@@ -3,7 +3,7 @@ import { Dashboard } from './components/Dashboard';
 import { DynamicBackground } from './components/DynamicBackground';
 import { LoginForm } from './components/LoginForm';
 import { Button } from './components/ui/Button';
-import { mockApi, UnauthorizedError } from './services/mockApi';
+import { api, UnauthorizedError } from './services/api';
 import { CurrentUser } from './types';
 
 type Session =
@@ -15,23 +15,23 @@ const App: React.FC = () => {
   const [session, setSession] = useState<Session>({ status: 'checking' });
 
   useEffect(() => {
-    mockApi.setUnauthorizedHandler(() => {
+    api.setUnauthorizedHandler(() => {
       setSession(previous => previous.status === 'login' ? previous : {
         status: 'login',
         notice: previous.status === 'ready' ? '登录已失效，请重新登录' : undefined,
       });
     });
-    const unsubscribe = mockApi.onTokenChange(() => setSession({ status: 'checking' }));
+    const unsubscribe = api.onTokenChange(() => setSession({ status: 'checking' }));
     return () => {
       unsubscribe();
-      mockApi.setUnauthorizedHandler();
+      api.setUnauthorizedHandler();
     };
   }, []);
 
   useEffect(() => {
     if (session.status !== 'checking') return;
     const controller = new AbortController();
-    mockApi.getMe(controller.signal).then(user => {
+    api.getMe(controller.signal).then(user => {
       if (!controller.signal.aborted) setSession({ status: 'ready', user });
     }).catch(error => {
       if (!controller.signal.aborted && !(error instanceof UnauthorizedError)) {
@@ -44,7 +44,7 @@ const App: React.FC = () => {
   const logout = async () => {
     setSession({ status: 'loggingOut' });
     try {
-      await mockApi.logout();
+      await api.logout();
       setSession({
         status: 'login',
         notice: session.status === 'ready' && session.user.auth_disabled

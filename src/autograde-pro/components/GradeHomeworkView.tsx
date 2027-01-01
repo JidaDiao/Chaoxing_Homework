@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AssignmentPlagiarismReview, ChaoxingAssignment, ChaoxingClass, ChaoxingCourse, PlagiarismPenalty } from '../types';
-import { mockApi } from '../services/mockApi';
+import { api } from '../services/api';
 import { ManualReviewBadge, needsReview } from './ManualReviewBadge';
 import { Button } from './ui/Button';
+import { ScoreReviewPanel } from './ScoreReviewPanel';
 import { UploadStatusBadge } from './UploadStatusBadge';
 
 type PenaltyMode = 'cap' | 'deduct';
@@ -14,7 +15,8 @@ const normalizeStudentNames = (value: string | string[]): string[] => {
   return Array.from(new Set(names.map(name => name.trim()).filter(Boolean)));
 };
 
-export const GradeHomeworkView: React.FC = () => {
+export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreReviewPanel>, 'onEditState'>> = ({ onEditState }) => {
+  const [scoreAssignmentId, setScoreAssignmentId] = useState<string>();
   const [activeCourseId, setActiveCourseId] = useState<string | null>(null);
   const [activeClassId, setActiveClassId] = useState<string | null>(null);
   const [courses, setCourses] = useState<ChaoxingCourse[]>([]);
@@ -56,12 +58,12 @@ export const GradeHomeworkView: React.FC = () => {
   const canUpload = selection.size > 0 && invalidUploadAssignments.length === 0;
 
   useEffect(() => {
-    mockApi.dataGetCourses().then(setCourses).catch(console.error);
+    api.dataGetCourses().then(setCourses).catch(console.error);
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    mockApi.getPlagiarismExemptStudents().then((names) => {
+    api.getPlagiarismExemptStudents().then((names) => {
       if (cancelled) return;
       setExemptStudentNames(names);
       setExemptStudentDraft(names.join('\n'));
@@ -78,7 +80,7 @@ export const GradeHomeworkView: React.FC = () => {
       setClasses([]);
       setActiveClassId('');
       setSelection(new Map());
-      mockApi.dataGetClasses(requestedCourseId).then((data) => {
+      api.dataGetClasses(requestedCourseId).then((data) => {
         if (!cancelled && requestedCourseId === activeCourseId) {
           setClasses(data);
         }
@@ -98,9 +100,9 @@ export const GradeHomeworkView: React.FC = () => {
     if (activeClassId) {
       const requestedClassId = activeClassId;
       setAssignments([]);
-      mockApi.dataGetAssignments(requestedClassId).then((data) => {
+      api.dataGetAssignments(requestedClassId).then((data) => {
         if (!cancelled && requestedClassId === activeClassId) {
-          setAssignments(data);
+          applyAssignments(data);
         }
       }).catch(console.error);
     } else {
@@ -119,7 +121,7 @@ export const GradeHomeworkView: React.FC = () => {
     }
     try {
       const results = await Promise.allSettled(
-        selectedIds.map(id => mockApi.createTask('grade', id))
+        selectedIds.map(id => api.createTask('grade', id))
       );
       const failed = results.filter(r => r.status === 'rejected');
       if (failed.length > 0) {
@@ -132,11 +134,20 @@ export const GradeHomeworkView: React.FC = () => {
     }
   };
 
+  const applyAssignments = (data: ChaoxingAssignment[]) => {
+    setAssignments(data);
+    setSelection(previous => {
+      const next = new Map(previous);
+      for (const row of data) if (next.has(row.id)) next.set(row.id, row);
+      return next;
+    });
+  };
+
   const refreshAssignments = async () => {
     if (!activeClassId) return;
     try {
-      const data = await mockApi.dataGetAssignments(activeClassId);
-      setAssignments(data);
+      const data = await api.dataGetAssignments(activeClassId);
+      applyAssignments(data);
     } catch (e) {
       console.error(e);
     }
@@ -154,8 +165,8 @@ export const GradeHomeworkView: React.FC = () => {
     }
     setIsUploading(true);
     try {
-      const review = await mockApi.reviewPlagiarismGroups(selectedIds, imageSimilarityEnabled);
-      const exemptNames = await mockApi.getPlagiarismExemptStudents();
+      const review = await api.reviewPlagiarismGroups(selectedIds, imageSimilarityEnabled);
+      const exemptNames = await api.getPlagiarismExemptStudents();
       setExemptStudentNames(exemptNames);
       setExemptStudentDraft(exemptNames.join('\n'));
       const groups = review.assignments.flatMap(item => item.groups);
@@ -186,7 +197,7 @@ export const GradeHomeworkView: React.FC = () => {
     penalties: Record<string, PlagiarismPenalty>,
     reviewId?: string | null,
   ) => {
-    await mockApi.uploadAssignmentTemplates(ids, penalties, reviewId);
+    await api.uploadAssignmentTemplates(ids, penalties, reviewId);
     alert(`上传任务已创建（${ids.length} 个作业），请前往【任务管理】查看进度`);
     await refreshAssignments();
   };
@@ -221,7 +232,7 @@ export const GradeHomeworkView: React.FC = () => {
     const normalized = normalizeStudentNames(names);
     setIsSavingExemptStudents(true);
     try {
-      await mockApi.updatePlagiarismExemptStudents(normalized);
+      await api.updatePlagiarismExemptStudents(normalized);
       setExemptStudentNames(normalized);
       setExemptStudentDraft(normalized.join('\n'));
     } finally {
@@ -252,7 +263,7 @@ export const GradeHomeworkView: React.FC = () => {
 
   const saveReviewDecision = async (status: 'draft' | 'uploaded' | 'skipped') => {
     if (!activeReviewId) return;
-    await mockApi.savePlagiarismReviewDecision(activeReviewId, {
+    await api.savePlagiarismReviewDecision(activeReviewId, {
       selected_group_keys: Array.from(selectedPenaltyGroups),
       plagiarism_penalties: buildSelectedPenalties(),
       penalty_mode: penaltyMode,
@@ -290,7 +301,7 @@ export const GradeHomeworkView: React.FC = () => {
     setIsUploading(true);
     try {
       if (activeReviewId) {
-        await mockApi.savePlagiarismReviewDecision(activeReviewId, {
+        await api.savePlagiarismReviewDecision(activeReviewId, {
           selected_group_keys: Array.from(selectedPenaltyGroups),
           plagiarism_penalties: {},
           penalty_mode: penaltyMode,
@@ -340,8 +351,22 @@ export const GradeHomeworkView: React.FC = () => {
     setSelection(next);
   };
 
+  if (scoreAssignmentId) {
+    return <ScoreReviewPanel assignmentId={scoreAssignmentId} onEditState={onEditState}
+      onBack={() => setScoreAssignmentId(undefined)}
+      onSaved={async result => {
+        // Keep the selection accurate even if refreshing the class fails after a successful PUT.
+        applyAssignments(assignments.map(row => row.id === scoreAssignmentId ? {
+          ...row,
+          manual_review_count: result.summary.manual_review_count,
+          has_attachment_manual_review: result.students.some(s => s.needs_manual_review && s.has_attachment),
+        } : row));
+        if (activeClassId) applyAssignments(await api.dataGetAssignments(activeClassId));
+      }} />;
+  }
+
   return (
-    <div className="h-full flex flex-col max-w-[1600px] mx-auto p-4 gap-6">
+    <div className="md:h-full flex flex-col max-w-[1600px] mx-auto md:p-4 gap-6">
       <div className="gb-card p-6 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-gradient-to-r from-white to-slate-50">
         <div>
           <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
@@ -352,7 +377,7 @@ export const GradeHomeworkView: React.FC = () => {
         </div>
       </div>
 
-      <div className="flex-1 grid grid-cols-1 md:grid-cols-3 gap-4 min-h-0">
+      <div className="flex-1 grid grid-cols-1 md:grid-cols-3 gap-4 md:min-h-[250px] auto-rows-[16rem] md:auto-rows-fr">
         <SelectionColumn title="课程列表" count={courses.length} showSelectAll={false}>
           {courses.map(c => (
             <SelectionItem
@@ -395,33 +420,40 @@ export const GradeHomeworkView: React.FC = () => {
           {assignments.map(a => {
             const inferredStatus = resolveAssignmentStatus(a);
             return (
-              <SelectionItem
-                key={a.id}
-                title={a.name}
-                subtitle={
-                  `状态: ${inferredStatus}${
-                    a.pending_count !== undefined && a.pending_count !== null
-                      ? ` · 未批改 ${a.pending_count}`
-                      : ''
-                  }`
-                }
-                statusColor={
-                  inferredStatus === 'graded' ? 'text-emerald-600' :
-                  inferredStatus === 'ungraded' ? 'text-amber-600' :
-                  inferredStatus === 'pending' ? 'text-blue-600' : 'text-slate-500'
-                }
-                reviewBadge={needsReview(a) && (
-                  <ManualReviewBadge
-                    hasAttachment={a.has_attachment_manual_review === true}
-                    count={a.manual_review_count}
-                  />
+              <div key={a.id} className="border-b last:border-0 pb-1">
+                <SelectionItem
+                  title={a.name}
+                  subtitle={
+                    `状态: ${inferredStatus}${
+                      a.pending_count !== undefined && a.pending_count !== null
+                        ? ` · 未批改 ${a.pending_count}`
+                        : ''
+                    }`
+                  }
+                  statusColor={
+                    inferredStatus === 'graded' ? 'text-emerald-600' :
+                    inferredStatus === 'ungraded' ? 'text-amber-600' :
+                    inferredStatus === 'pending' ? 'text-blue-600' : 'text-slate-500'
+                  }
+                  reviewBadge={needsReview(a) && (
+                    <ManualReviewBadge
+                      hasAttachment={a.has_attachment_manual_review === true}
+                      count={a.manual_review_count}
+                    />
+                  )}
+                  statusBadge={<UploadStatusBadge status={a.upload_status} uploadedAt={a.uploaded_at} />}
+                  isSelected={selection.has(a.id)}
+                  onCheck={() => toggleAssignmentSelection(a)}
+                  showCheckbox
+                  onClick={() => toggleAssignmentSelection(a)}
+                />
+                {inferredStatus === 'graded' && (
+                  <Button size="sm" variant="ghost" className="ml-4 max-md:min-h-11"
+                    disabled={isUploading} onClick={() => setScoreAssignmentId(a.id)}>
+                    <span className="text-primary">成绩分布与微调</span>
+                  </Button>
                 )}
-                statusBadge={<UploadStatusBadge status={a.upload_status} uploadedAt={a.uploaded_at} />}
-                isSelected={selection.has(a.id)}
-                onCheck={() => toggleAssignmentSelection(a)}
-                showCheckbox
-                onClick={() => toggleAssignmentSelection(a)}
-              />
+              </div>
             );
           })}
         </SelectionColumn>
@@ -445,7 +477,7 @@ export const GradeHomeworkView: React.FC = () => {
             </span>
           )}
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <label className="hidden md:flex items-center gap-2 text-xs text-slate-600">
             <input
               type="checkbox"
@@ -463,7 +495,7 @@ export const GradeHomeworkView: React.FC = () => {
           >
             {selection.size === 1 && selectedAssignment?.upload_status === '上传失败'
               ? '重试上传'
-              : '上传批量模板'}
+              : '上传成绩'}
           </Button>
           <Button
             variant="primary"
@@ -820,6 +852,14 @@ const SelectionItem: React.FC<{
       flex items-center gap-3 p-3 rounded cursor-pointer transition-all border
       ${isActive ? 'bg-blue-50 border-blue-200' : 'bg-white border-transparent hover:bg-slate-50 hover:border-slate-200'}
     `}
+    role={showCheckbox ? undefined : 'button'}
+    tabIndex={showCheckbox ? undefined : 0}
+    onKeyDown={e => {
+      if (!showCheckbox && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        onClick();
+      }
+    }}
     onClick={onClick}
   >
     {showCheckbox ? (

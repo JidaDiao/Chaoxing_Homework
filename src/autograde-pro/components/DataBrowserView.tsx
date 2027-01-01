@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ChaoxingCourse, ChaoxingClass, ChaoxingAssignment, DataStudentSummary, DataStudentDetail } from '../types';
-import { mockApi } from '../services/mockApi';
+import { StorageGovernancePanel } from './StorageGovernancePanel';
+import { api, UnauthorizedError } from '../services/api';
 import { ManualReviewBadge, needsReview } from './ManualReviewBadge';
 import { Button } from './ui/Button';
 import { formatLocalTime } from '../utils/time';
@@ -38,7 +39,21 @@ export const DataBrowserView: React.FC = () => {
   const [students, setStudents] = useState<DataStudentSummary[]>([]);
   const [studentDetail, setStudentDetail] = useState<DataStudentDetail | null>(null);
 
-  const [savingStudent, setSavingStudent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState('');
+
+  const runAction = async (action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setActionError('');
+    try {
+      await action();
+    } catch (e) {
+      if (!(e instanceof UnauthorizedError)) setActionError(e instanceof Error ? e.message : '操作失败，请重试。');
+    } finally {
+      setBusy(false);
+    }
+  };
   const [detailError, setDetailError] = useState(false);
   const [detailRevision, setDetailRevision] = useState(0);
 
@@ -75,27 +90,27 @@ export const DataBrowserView: React.FC = () => {
   );
 
   const loadCourses = async () => {
-    const data = await mockApi.dataGetCourses();
+    const data = await api.dataGetCourses();
     setCourses(data);
   };
 
   const loadClasses = async (courseId: string) => {
-    const data = await mockApi.dataGetClasses(courseId);
+    const data = await api.dataGetClasses(courseId);
     setClasses(data);
   };
 
   const loadAssignments = async (classId: string) => {
-    const data = await mockApi.dataGetAssignments(classId);
+    const data = await api.dataGetAssignments(classId);
     setAssignments(data);
   };
 
   const loadStudents = async (assignmentId: string) => {
-    const data = await mockApi.dataGetStudents(assignmentId);
+    const data = await api.dataGetStudents(assignmentId);
     setStudents(data);
   };
 
   const loadAssignmentPayload = async (assignmentId: string) => {
-    const data = await mockApi.dataGetAssignmentPayload(assignmentId);
+    const data = await api.dataGetAssignmentPayload(assignmentId);
     setAssignmentPayloadJson(JSON.stringify(data.payload, null, 2));
     setAssignmentPayloadLoaded(true);
   };
@@ -116,7 +131,12 @@ export const DataBrowserView: React.FC = () => {
     setActiveAssignmentId('');
     setActiveStudentName('');
     setStudentDetail(null);
-    loadClasses(activeCourseId).catch(console.error);
+    setClasses([]);
+    let cancelled = false;
+    api.dataGetClasses(activeCourseId).then(rows => {
+      if (!cancelled) setClasses(rows);
+    }).catch(console.error);
+    return () => { cancelled = true; };
   }, [activeCourseId]);
 
   useEffect(() => {
@@ -129,7 +149,12 @@ export const DataBrowserView: React.FC = () => {
     setStudents([]);
     setActiveStudentName('');
     setStudentDetail(null);
-    loadAssignments(activeClassId).catch(console.error);
+    setAssignments([]);
+    let cancelled = false;
+    api.dataGetAssignments(activeClassId).then(rows => {
+      if (!cancelled) setAssignments(rows);
+    }).catch(console.error);
+    return () => { cancelled = true; };
   }, [activeClassId]);
 
   useEffect(() => {
@@ -141,9 +166,14 @@ export const DataBrowserView: React.FC = () => {
     }
     setActiveStudentName('');
     setStudentDetail(null);
-    loadStudents(activeAssignmentId).catch(console.error);
+    setStudents([]);
+    let cancelled = false;
+    api.dataGetStudents(activeAssignmentId).then(rows => {
+      if (!cancelled) setStudents(rows);
+    }).catch(console.error);
     setAssignmentPayloadLoaded(false);
     setAssignmentPayloadJson('');
+    return () => { cancelled = true; };
   }, [activeAssignmentId]);
 
   const applyStudentDetail = (data: DataStudentDetail) => {
@@ -166,10 +196,10 @@ export const DataBrowserView: React.FC = () => {
     setDetailError(false);
     if (!activeAssignmentId || !activeStudentName) return;
     let cancelled = false;
-    mockApi.dataGetStudentDetail(activeAssignmentId, activeStudentName).then(data => {
+    api.dataGetStudentDetail(activeAssignmentId, activeStudentName).then(data => {
       if (!cancelled) applyStudentDetail(data);
-    }).catch(() => {
-      if (!cancelled) setDetailError(true);
+    }).catch(e => {
+      if (!cancelled && !(e instanceof UnauthorizedError)) setDetailError(true);
     });
     return () => { cancelled = true; };
   }, [activeAssignmentId, activeStudentName, detailRevision]);
@@ -224,7 +254,7 @@ export const DataBrowserView: React.FC = () => {
 
   const handleSaveCourse = async () => {
     if (!activeCourseId) return;
-    await mockApi.dataUpdateCourse(activeCourseId, {
+    await api.dataUpdateCourse(activeCourseId, {
       name: courseDraft.name || undefined,
       course_url: courseDraft.course_url || null,
     });
@@ -233,7 +263,7 @@ export const DataBrowserView: React.FC = () => {
 
   const handleSaveClass = async () => {
     if (!activeClassId) return;
-    await mockApi.dataUpdateClass(activeClassId, {
+    await api.dataUpdateClass(activeClassId, {
       name: classDraft.name || undefined,
     });
     if (activeCourseId) {
@@ -244,7 +274,7 @@ export const DataBrowserView: React.FC = () => {
   const handleSaveAssignment = async () => {
     if (!activeAssignmentId) return;
     const pendingValue = assignmentDraft.pending_count.trim();
-    await mockApi.dataUpdateAssignment(activeAssignmentId, {
+    await api.dataUpdateAssignment(activeAssignmentId, {
       title: assignmentDraft.title || undefined,
       status: assignmentDraft.status || undefined,
       due_at: assignmentDraft.due_at || null,
@@ -253,6 +283,17 @@ export const DataBrowserView: React.FC = () => {
     });
     if (activeClassId) {
       await loadAssignments(activeClassId);
+    }
+  };
+
+  const refreshAfterChange = async (includeStudents: boolean) => {
+    try {
+      await Promise.all([
+        loadAssignments(activeClassId),
+        includeStudents && loadStudents(activeAssignmentId),
+      ]);
+    } catch (e) {
+      if (!(e instanceof UnauthorizedError)) setActionError('修改已生效，列表刷新失败，请重新选择班级。');
     }
   };
 
@@ -265,16 +306,16 @@ export const DataBrowserView: React.FC = () => {
       alert('作业数据 JSON 格式错误');
       return;
     }
-    const result = await mockApi.dataUpdateAssignmentPayload(activeAssignmentId, { payload: parsed });
+    const result = await api.dataUpdateAssignmentPayload(activeAssignmentId, { payload: parsed });
     setAssignmentPayloadJson(JSON.stringify(result.payload, null, 2));
     setAssignmentPayloadLoaded(true);
-    await loadStudents(activeAssignmentId);
     setActiveStudentName('');
     setStudentDetail(null);
+    await refreshAfterChange(true);
   };
 
   const handleSaveStudent = async () => {
-    if (savingStudent || !activeAssignmentId || !activeStudentName) return;
+    if (!activeAssignmentId || !activeStudentName) return;
     let parsed: Record<string, any>;
     try {
       parsed = JSON.parse(studentDraftJson);
@@ -286,25 +327,17 @@ export const DataBrowserView: React.FC = () => {
       name: studentDraftName && studentDraftName !== activeStudentName ? studentDraftName : undefined,
       answers: parsed,
     };
-    setSavingStudent(true);
-    try {
-      const updated = await mockApi.dataUpdateStudent(activeAssignmentId, activeStudentName, payload);
-      applyStudentDetail(updated);
-      setActiveStudentName(updated.name);
-      await loadAssignments(activeClassId).catch(() => {
-        alert('学生作业已保存，作业核验人数刷新失败，请重新选择班级。');
-      });
-    } catch {
-      alert('学生作业保存失败，请重试。');
-    } finally {
-      setSavingStudent(false);
-    }
+    const updated = await api.dataUpdateStudent(activeAssignmentId, activeStudentName, payload);
+    applyStudentDetail(updated);
+    setActiveStudentName(updated.name);
+    setAssignmentPayloadLoaded(false);
+    await refreshAfterChange(false);
   };
 
   const handleDeleteCourse = async () => {
     if (!activeCourseId) return;
     if (!confirm('确定要删除该课程及其全部数据吗？')) return;
-    await mockApi.dataDeleteCourse(activeCourseId);
+    await api.dataDeleteCourse(activeCourseId);
     setActiveCourseId('');
     setActiveClassId('');
     setActiveAssignmentId('');
@@ -316,7 +349,7 @@ export const DataBrowserView: React.FC = () => {
   const handleDeleteClass = async () => {
     if (!activeClassId) return;
     if (!confirm('确定要删除该班级及其全部数据吗？')) return;
-    await mockApi.dataDeleteClass(activeClassId);
+    await api.dataDeleteClass(activeClassId);
     setActiveClassId('');
     setActiveAssignmentId('');
     setActiveStudentName('');
@@ -329,7 +362,7 @@ export const DataBrowserView: React.FC = () => {
   const handleDeleteAssignment = async () => {
     if (!activeAssignmentId) return;
     if (!confirm('确定要删除该作业及其全部数据吗？')) return;
-    await mockApi.dataDeleteAssignment(activeAssignmentId);
+    await api.dataDeleteAssignment(activeAssignmentId);
     setActiveAssignmentId('');
     setActiveStudentName('');
     setStudentDetail(null);
@@ -341,10 +374,11 @@ export const DataBrowserView: React.FC = () => {
   const handleDeleteStudent = async () => {
     if (!activeAssignmentId || !activeStudentName) return;
     if (!confirm('确定要删除该学生的作业数据吗？')) return;
-    await mockApi.dataDeleteStudent(activeAssignmentId, activeStudentName);
+    await api.dataDeleteStudent(activeAssignmentId, activeStudentName);
     setActiveStudentName('');
     setStudentDetail(null);
-    await loadStudents(activeAssignmentId);
+    setAssignmentPayloadLoaded(false);
+    await refreshAfterChange(true);
   };
 
   const activeStudent = students.find(item => item.name === activeStudentName);
@@ -354,18 +388,20 @@ export const DataBrowserView: React.FC = () => {
   const showCoursePanel = !!activeCourseId && !activeClassId;
 
   return (
-    <div className="h-full flex flex-col gap-6 max-w-[1600px] mx-auto">
-      <div className="gb-card p-6 flex items-center justify-between">
+    <div className="space-y-4 max-w-[1600px] mx-auto">
+      <div className="gb-card p-4 md:p-6 flex flex-wrap gap-3 items-center justify-between">
         <div>
           <h2 className="text-xl font-bold text-slate-900">数据库数据浏览</h2>
           <p className="text-slate-500 text-sm mt-1">课程 → 班级 → 作业 → 学生作业</p>
         </div>
-        <Button variant="secondary" onClick={() => loadCourses()}>
+        <Button variant="secondary" disabled={busy} onClick={() => runAction(loadCourses)}>
           刷新课程
         </Button>
       </div>
 
-      <fieldset disabled={savingStudent} className="grid grid-cols-1 xl:grid-cols-[minmax(0,420px)_minmax(0,1fr)] gap-6 min-h-0 min-w-0">
+      <StorageGovernancePanel />
+      {actionError && <p role="alert" className="text-sm text-rose-700">{actionError}</p>}
+      <fieldset disabled={busy} className="grid grid-cols-1 xl:grid-cols-[minmax(0,420px)_minmax(0,1fr)] gap-6 min-h-0 min-w-0">
         <div className="flex flex-col gap-4 min-h-0">
         <SelectionColumn title="课程列表" count={courses.length} className="min-h-[220px] max-h-[300px]">
           {courses.map((course) => (
@@ -405,7 +441,7 @@ export const DataBrowserView: React.FC = () => {
                 item.status === 'graded' || item.status === 'ungraded'
                   ? item.status
                   : (item.pending_count === 0 ? 'graded' : 'ungraded')
-              } ${item.pending_count !== undefined ? `· 未批阅 ${item.pending_count}` : ''}`}
+              } ${item.pending_count != null ? `· 未批阅 ${item.pending_count}` : ''}`}
               badge={needsReview(item) && (
                 <ManualReviewBadge
                   hasAttachment={item.has_attachment_manual_review === true}
@@ -441,7 +477,7 @@ export const DataBrowserView: React.FC = () => {
       <div className="gb-card p-6 min-h-[420px] flex flex-col">
         {showStudentPanel ? (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap gap-2 items-center justify-between">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">学生作业详情</h3>
                 <div className="text-xs text-slate-600">
@@ -452,8 +488,8 @@ export const DataBrowserView: React.FC = () => {
                 )}
               </div>
               <div className="flex gap-2">
-                <Button variant="danger" onClick={handleDeleteStudent}>删除学生</Button>
-                <Button variant="primary" isLoading={savingStudent} onClick={handleSaveStudent}>保存修改</Button>
+                <Button variant="danger" onClick={() => runAction(handleDeleteStudent)}>删除学生</Button>
+                <Button variant="primary" isLoading={busy} onClick={() => runAction(handleSaveStudent)}>保存修改</Button>
               </div>
             </div>
             {studentDetail.attachments?.length > 0 && (
@@ -489,14 +525,14 @@ export const DataBrowserView: React.FC = () => {
           ) : <p role="status">正在加载学生作业…</p>
         ) : showAssignmentPanel && activeAssignment ? (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap gap-2 items-center justify-between">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">作业信息</h3>
                 <div className="text-xs text-slate-500">{activeAssignment.id}</div>
               </div>
               <div className="flex gap-2">
-                <Button variant="danger" onClick={handleDeleteAssignment}>删除作业</Button>
-                <Button variant="primary" onClick={handleSaveAssignment}>保存修改</Button>
+                <Button variant="danger" onClick={() => runAction(handleDeleteAssignment)}>删除作业</Button>
+                <Button variant="primary" onClick={() => runAction(handleSaveAssignment)}>保存修改</Button>
               </div>
             </div>
             <div className="grid grid-cols-12 gap-4">
@@ -517,15 +553,15 @@ export const DataBrowserView: React.FC = () => {
               <InputField label="未批阅人数" value={assignmentDraft.pending_count} onChange={(v) => setAssignmentDraft((prev) => ({ ...prev, pending_count: v }))} />
             </div>
             <div className="bg-slate-50 border border-slate-200 rounded p-4 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap gap-2 items-center justify-between">
                 <div>
                   <div className="text-xs text-slate-500">作业数据 JSON（题目 + 学生回答）</div>
                 </div>
                 <div className="flex gap-2">
                   {!assignmentPayloadLoaded ? (
-                    <Button variant="secondary" onClick={() => loadAssignmentPayload(activeAssignment.id)}>加载作业数据</Button>
+                    <Button variant="secondary" onClick={() => runAction(() => loadAssignmentPayload(activeAssignment.id))}>加载作业数据</Button>
                   ) : (
-                    <Button variant="primary" onClick={handleSaveAssignmentPayload}>保存作业数据</Button>
+                    <Button variant="primary" onClick={() => runAction(handleSaveAssignmentPayload)}>保存作业数据</Button>
                   )}
                 </div>
               </div>
@@ -542,14 +578,14 @@ export const DataBrowserView: React.FC = () => {
           </div>
         ) : showClassPanel && activeClass ? (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap gap-2 items-center justify-between">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">班级信息</h3>
                 <div className="text-xs text-slate-500">{activeClass.id}</div>
               </div>
               <div className="flex gap-2">
-                <Button variant="danger" onClick={handleDeleteClass}>删除班级</Button>
-                <Button variant="primary" onClick={handleSaveClass}>保存修改</Button>
+                <Button variant="danger" onClick={() => runAction(handleDeleteClass)}>删除班级</Button>
+                <Button variant="primary" onClick={() => runAction(handleSaveClass)}>保存修改</Button>
               </div>
             </div>
             <div className="grid grid-cols-12 gap-4">
@@ -558,14 +594,14 @@ export const DataBrowserView: React.FC = () => {
           </div>
         ) : showCoursePanel && activeCourse ? (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap gap-2 items-center justify-between">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">课程信息</h3>
                 <div className="text-xs text-slate-500">{activeCourse.id}</div>
               </div>
               <div className="flex gap-2">
-                <Button variant="danger" onClick={handleDeleteCourse}>删除课程</Button>
-                <Button variant="primary" onClick={handleSaveCourse}>保存修改</Button>
+                <Button variant="danger" onClick={() => runAction(handleDeleteCourse)}>删除课程</Button>
+                <Button variant="primary" onClick={() => runAction(handleSaveCourse)}>保存修改</Button>
               </div>
             </div>
             <div className="grid grid-cols-12 gap-4">

@@ -1,7 +1,7 @@
 
 import React, { useEffect, useState, useRef } from 'react';
 import { LogMessage } from '../types';
-import { mockApi } from '../services/mockApi';
+import { api } from '../services/api';
 
 interface LogViewerProps {
   taskId: string | null;
@@ -19,7 +19,7 @@ export const LogViewer: React.FC<LogViewerProps> = ({ taskId }) => {
       return;
     }
     setLogs([]);
-    const unsubscribe = mockApi.subscribeLogs(taskId, (log) => {
+    const unsubscribe = api.subscribeLogs(taskId, (log) => {
       setLogs(prev => [...prev, log].slice(-2000));
     });
     return () => unsubscribe();
@@ -39,14 +39,14 @@ export const LogViewer: React.FC<LogViewerProps> = ({ taskId }) => {
 
   const handleDownload = () => {
       if(taskId) {
-          mockApi.downloadTaskLogs(taskId).catch(err => alert('下载失败: ' + err.message));
+          api.downloadTaskLogs(taskId).catch(err => alert('下载失败: ' + err.message));
       }
   };
 
   const handleClear = async () => {
       if(taskId && confirm('确定要清空该任务的远端日志吗？此操作不可恢复。')) {
           try {
-              await mockApi.clearTaskLogs(taskId);
+              await api.clearTaskLogs(taskId);
               setLogs([]); // Clear local
           } catch(e: any) {
               alert('清空失败: ' + e.message);

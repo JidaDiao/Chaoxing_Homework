@@ -6,7 +6,7 @@ import {
   PlagiarismReviewListItem,
   PlagiarismStudentSubmission,
 } from '../types';
-import { mockApi } from '../services/mockApi';
+import { api } from '../services/api';
 import { Button } from './ui/Button';
 import { formatLocalTime } from '../utils/time';
 
@@ -146,7 +146,7 @@ export const PlagiarismReviewAuditView: React.FC = () => {
     setIsLoading(true);
     setError(null);
     try {
-      const data = await mockApi.listPlagiarismReviews();
+      const data = await api.listPlagiarismReviews();
       setReviews(data);
       if (!activeReviewId && data[0]) {
         setActiveReviewId(data[0].id);
@@ -170,7 +170,7 @@ export const PlagiarismReviewAuditView: React.FC = () => {
     let cancelled = false;
     setIsLoading(true);
     setError(null);
-    mockApi.getPlagiarismReviewDetail(activeReviewId)
+    api.getPlagiarismReviewDetail(activeReviewId)
       .then((data) => {
         if (cancelled) return;
         setDetail(data);
@@ -528,7 +528,7 @@ const ReviewImage: React.FC<{ url: string; shared: boolean }> = ({ url, shared }
   useEffect(() => {
     const controller = new AbortController();
     let objectUrl = '';
-    mockApi.getPlagiarismImage(url, controller.signal).then(blob => {
+    api.getPlagiarismImage(url, controller.signal).then(blob => {
       if (controller.signal.aborted) return;
       // Only open raster images under the application's origin.
       if (!/^image\/(png|jpe?g|gif|webp|bmp|avif|apng)$/i.test(blob.type)) {

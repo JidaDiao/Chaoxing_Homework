@@ -12,6 +12,8 @@ export default defineConfig(() => {
           '/auth': 'http://127.0.0.1:8000',
           '/token': 'http://127.0.0.1:8000',
           '/configs': 'http://127.0.0.1:8000',
+          '/dashboard': 'http://127.0.0.1:8000',
+          '/storage': 'http://127.0.0.1:8000',
           '/tasks': 'http://127.0.0.1:8000',
           '/chaoxing': 'http://127.0.0.1:8000',
           '/courses': 'http://127.0.0.1:8000',
