@@ -208,3 +208,12 @@ def test_api_outage_does_not_multiply_batch_requests():
         scorer.grade_students_batch({"a": [], "b": []})
     assert model.create_response_with_context.call_count == 2
     assert scorer.get_final_scores() == {}
+
+
+def test_legacy_config_ignores_host_argv(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["host", "--not-a-cli-option"])
+    from config import config
+    from config.args import config as legacy
+
+    assert legacy is config and config.mode == "all"
+    assert parse_config(["--mode", "grade"]).mode == "grade"

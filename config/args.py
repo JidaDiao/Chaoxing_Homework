@@ -136,3 +136,18 @@ def parse_config(argv=None):
                   for item in value.split(",") if item.strip()]
         setattr(args, key, values)
     return args
+
+
+class _LegacyDefaults:
+    """Allow older scripts to override defaults without parsing their process argv."""
+
+    def __getattr__(self, key):
+        if key.startswith("_"):
+            raise AttributeError(key)
+        defaults = self.__dict__.get("_defaults")
+        if defaults is None:
+            self._defaults = defaults = parse_config([])
+        return getattr(defaults, key)
+
+
+config = _LegacyDefaults()

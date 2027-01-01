@@ -270,3 +270,20 @@ def test_invalid_class_refresh_rolls_back_with_cache(client):
             )
         assert db.get(models.Assignment, "rollback").title == "title"
         assert crud.get_assignment_cache(db, "rollback") is None
+
+
+def test_unconfirmed_upload_is_not_submitted_twice(client, monkeypatch, tmp_path):
+    from crawler.processor import UploadUnconfirmed
+
+    with database.SessionLocal() as db:
+        setup_assignment(db, "unknown")
+    browser = OfflineBrowser()
+    browser.generation = 1
+    monkeypatch.setattr(task_manager, "_create_browser", lambda: browser)
+    monkeypatch.setattr(task_manager, "_prepare_upload_template", lambda *args: tmp_path / "upload.xls")
+    upload = AsyncMock(side_effect=UploadUnconfirmed("check import history"))
+    monkeypatch.setattr(HomeworkProcessor, "upload_import_template", upload)
+    with pytest.raises(RuntimeError, match="部分作业上传失败"):
+        asyncio.run(task_manager._run_upload_batch_task("uncertain", ["unknown"]))
+    upload.assert_awaited_once()
+    browser.stop.assert_awaited_once()
