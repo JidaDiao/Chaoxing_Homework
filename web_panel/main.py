@@ -1,21 +1,28 @@
-from fastapi import FastAPI, Request
+from contextlib import asynccontextmanager
+from fastapi import Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 import glob
 import os
-from . import models, database, crud, schemas
+from . import models, database, crud, schemas, dependencies
 from .routers import auth, config, tasks, course_crawl, autograde, data_admin
 from .database import engine
 from .services import config_loader
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 # Create tables
 models.Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="Chaoxing Homework Control Panel")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    startup_event()
+    yield
+
+
+app = FastAPI(title="Chaoxing Homework Control Panel", lifespan=lifespan)
 
 
 class AutogradeStaticFiles(StaticFiles):
@@ -58,10 +65,19 @@ app.include_router(autograde.router)
 app.include_router(data_admin.router)
 # app.include_router(views.router) # Future
 
-@app.on_event("startup")
 def startup_event():
     db = database.SessionLocal()
     try:
+        message = "服务重启导致任务中断"
+        for model in (models.Task, models.CrawlJob):
+            db.query(model).filter_by(status="running").update(
+                {"status": "failed", "error_message": message, "end_time": datetime.now(timezone.utc)}
+            )
+        db.query(models.CrawlJobItem).filter_by(status="running").update(
+            {"status": "failed", "last_error": message}
+        )
+        db.commit()
+
         # Create initial admin user
         admin_user = os.getenv("ADMIN_USER", "admin")
         admin_pass = os.getenv("ADMIN_PASSWORD", "admin")
@@ -78,7 +94,7 @@ def startup_event():
         config_loader.seed_configs(db)
 
         with engine.connect() as conn:
-            columns = [row[1] for row in conn.execute(text("PRAGMA table_info(assignments)")).fetchall()]
+            columns = {column["name"] for column in inspect(conn).get_columns("assignments")}
             if "pending_count" not in columns:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN pending_count INTEGER"))
                 conn.commit()
@@ -107,7 +123,6 @@ def startup_event():
             payload["graded"] = bool(assignment and assignment.status == "graded")
             result.payload_json = json.dumps(payload, ensure_ascii=False)
             result.content_hash = hashlib.sha1(result.payload_json.encode("utf-8")).hexdigest()
-            result.fetched_at = datetime.utcnow()
         db.commit()
             
     finally:
@@ -117,6 +132,6 @@ def startup_event():
 async def root(request: Request):
     return FileResponse(AUTOGRADE_INDEX, media_type="text/html")
 
-@app.get("/dashboard")
+@app.get("/dashboard", dependencies=[Depends(dependencies.get_current_user)])
 async def dashboard(request: Request):
     return FileResponse(AUTOGRADE_INDEX, media_type="text/html")

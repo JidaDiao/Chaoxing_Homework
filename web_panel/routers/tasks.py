@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from typing import List, Optional
+from typing import List
 from .. import crud, schemas, dependencies, models, database
 from ..services.task_manager import task_manager
 from ..services.logger import task_logger

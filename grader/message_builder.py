@@ -1,7 +1,5 @@
-import re
-import json
 import logging
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 from .interface import IMessageBuilder
 from utils import download_image
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -92,14 +90,14 @@ class MessageBuilder(IMessageBuilder):
         # 遍历学生的所有回答
         for question_num, (question, answer) in enumerate(student_answers.items(), 1):
             # 添加问题和文本答案
-            answer_text = answer["text"][0] if answer["text"] else ""
+            answer_text = "\n".join(answer.get("text") or [])
             content_parts.append({
                 "type": "text",
                 "text": f"\n题目{question_num}：\n学生答案：{answer_text}"
             })
 
             # 处理学生提交的截图
-            if answer["images"]:
+            if answer.get("images"):
                 content_parts.append({
                     "type": "text",
                     "text": f"题目{question_num}对应的学生截图："
@@ -127,86 +125,37 @@ class MessageBuilder(IMessageBuilder):
             #     "text": "---"
             # })
 
-        # 下载所有图片
-        downloaded_images = MessageBuilder.download_images(all_image_urls)
-
-        # 创建图片URL到base64的映射
-        image_map = {}
-        for i, image_url in enumerate(all_image_urls):
-            if i < len(downloaded_images):
-                image_map[image_url] = downloaded_images[i]
-
-        # 替换占位符为实际图片
-        final_content_parts = []
-        for part in content_parts:
-            if part["type"] == "image_placeholder":
-                if part["image_url"] in image_map:
-                    final_content_parts.append(image_map[part["image_url"]])
-                else:
-                    # 如果图片下载失败，添加错误提示
-                    final_content_parts.append({
-                        "type": "text",
-                        "text": f"[图{part['image_id']}下载失败]"
-                    })
-            else:
-                final_content_parts.append(part)
-
-        # 创建最终的消息列表
-        student_answers_list = [
-            {"role": "user", "content": final_content_parts}]
-        return student_answers_list
+        parts = MessageBuilder._resolve_images(content_parts, all_image_urls, "图")
+        return [{"role": "user", "content": parts}]
 
     @staticmethod
-    def download_images(image_urls: List[str]) -> List[Dict[str, Any]]:
-        """下载学生提交的所有图片
+    def _resolve_images(parts, urls, label):
+        image_map = MessageBuilder.download_images(urls)
+        return [
+            part if part["type"] != "image_placeholder" else
+            image_map.get(part["image_url"]) or {"type": "text", "text": f"[{label}{part['image_id']}下载失败]"}
+            for part in parts
+        ]
 
-        Args:
-            image_urls: 图片URL的列表
-
-        Returns:
-            包含已下载图片的消息列表
-        """
-        image_content_list = []
-
-        # 并行下载所有图片
+    @staticmethod
+    def download_images(image_urls: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
+        """Download each distinct URL once. Keep failed URLs in the result."""
+        images = dict.fromkeys(image_urls)
         with ThreadPoolExecutor(max_workers=5) as executor:
-            future_to_img = {
-                executor.submit(download_image, url): url
-                for url in image_urls  # 修复：移除.items()
-            }
-
-            for future in as_completed(future_to_img):
-                url = future_to_img[future]  # 修复：移除不必要的解包
+            futures = {executor.submit(download_image, url): url for url in images}
+            for future in as_completed(futures):
+                url = futures[future]
                 try:
-                    img_base64 = future.result()
-                    if img_base64:
-                        image_content_list.append(
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/jpeg;base64,{img_base64}"
-                                },
-                            }
-                        )
-                    else:
-                        logging.warning(f"无法下载图片: {url}")
+                    data = future.result()
                 except Exception as exc:
-                    logging.error(f"下载图片时出错: {url}: {exc}")
+                    logging.warning("图片下载失败: %s", type(exc).__name__)
+                    continue
+                if data:
+                    images[url] = {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}}
+        return images
 
-        return image_content_list
-
-    def _build_question_stem(self, homework_data: Dict[str, Any]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """构建题目内容字符串
-
-        将作业数据中的题目信息和正确答案格式化为系统提示使用的内容列表。
-        采用与create_student_messages_with_images相同的组织方式。
-
-        Args:
-            homework_data: 作业数据，包含题目信息和答案
-
-        Returns:
-            格式化后的题目内容列表和相关图片内容列表的元组
-        """
+    def _build_question_stem(self, homework_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Interleave reference screenshots with their original questions."""
         # 构建交错排列的content数组
         content_parts = [
             {
@@ -228,7 +177,7 @@ class MessageBuilder(IMessageBuilder):
             })
 
             # 处理题目的参考截图
-            if value['题干']['images']:
+            if value['题干'].get('images'):
                 content_parts.append({
                     "type": "text",
                     "text": f"题目{question_num}对应的参考截图："
@@ -256,31 +205,7 @@ class MessageBuilder(IMessageBuilder):
                 "text": "---"
             })
 
-        # 下载所有图片
-        downloaded_images = MessageBuilder.download_images(all_image_urls)
-
-        # 创建图片URL到base64的映射
-        image_map = {}
-        for i, image_url in enumerate(all_image_urls):
-            if i < len(downloaded_images):
-                image_map[image_url] = downloaded_images[i]
-
-        # 替换占位符为实际图片
-        final_content_parts = []
-        for part in content_parts:
-            if part["type"] == "image_placeholder":
-                if part["image_url"] in image_map:
-                    final_content_parts.append(image_map[part["image_url"]])
-                else:
-                    # 如果图片下载失败，添加错误提示
-                    final_content_parts.append({
-                        "type": "text",
-                        "text": f"[参考图{part['image_id']}下载失败]"
-                    })
-            else:
-                final_content_parts.append(part)
-
-        return final_content_parts
+        return self._resolve_images(content_parts, all_image_urls, "参考图")
 
     @staticmethod
     def _build_question_stem_text(homework_data: Dict[str, Any]) -> str:
@@ -316,6 +241,8 @@ class MessageBuilder(IMessageBuilder):
             question_stem=question_stem_text,
         )
         system_prompt = f"{system_prompt}\n\n{PREPARE_OUTPUT_CONSTRAINTS}"
+        if "maximum" in homework_data:
+            system_prompt += f"\n以题干标注的各题满分为准，本次评分上限为 {homework_data['maximum']:g} 分。"
         text_content_list = [{"type": "text", "text": system_prompt}]
         messages = [
             {"role": "system", "content": text_content_list},
@@ -345,6 +272,8 @@ class MessageBuilder(IMessageBuilder):
             grading_standard=grading_standard,
         )
         system_prompt = f"{system_prompt}\n\n{FEW_SHOT_OUTPUT_CONSTRAINTS}"
+        if "maximum" in homework_data:
+            system_prompt += f"\n以题干标注的各题满分为准，本次评分上限为 {homework_data['maximum']:g} 分。"
         text_content_list = [{"type": "text", "text": system_prompt}]
         messages = [
             {"role": "system", "content": text_content_list},

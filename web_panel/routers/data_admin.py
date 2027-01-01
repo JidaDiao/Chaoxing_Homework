@@ -8,6 +8,7 @@ from typing import Dict, List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from core.homework import attachment_info, student_info
 from .. import crud, schemas, dependencies, models
 
 router = APIRouter(
@@ -88,7 +89,32 @@ def delete_class(class_id: str, db: Session = Depends(dependencies.get_db)):
 
 @router.get("/classes/{class_id}/assignments", response_model=List[schemas.Assignment])
 def list_assignments(class_id: str, db: Session = Depends(dependencies.get_db)):
-    return crud.list_assignments_with_results(db, class_id)
+    assignments = crud.list_assignments_with_results(db, class_id)
+    if not assignments:
+        return []
+    result = models.CrawlResult
+    latest = (db.query(result.id)
+              .filter(result.assignment_id == models.Assignment.id)
+              .order_by(result.fetched_at.desc(), result.id.desc())
+              .correlate(models.Assignment).limit(1).scalar_subquery())
+    rows = (db.query(models.Assignment.id, result.payload_json)
+            .join(result, result.id == latest).filter(models.Assignment.class_id == class_id))
+    counts = {}
+    for assignment_id, raw in rows:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("学生回答"), dict):
+            infos = (student_info(payload, name) for name in payload["学生回答"])
+            counts[assignment_id] = sum(i["needs_manual_review"] and i["has_attachment"] for i in infos)
+    output = []
+    for row in assignments:
+        item = schemas.Assignment.model_validate(row)
+        item.manual_review_count = counts.get(row.id, 0)
+        item.has_attachment_manual_review = item.manual_review_count > 0
+        output.append(item)
+    return output
 
 
 @router.get("/assignments/{assignment_id}", response_model=schemas.Assignment)
@@ -160,7 +186,9 @@ def list_students(assignment_id: str, db: Session = Depends(dependencies.get_db)
     output = []
     for name, answer in answers.items():
         answer_count = len(answer) if isinstance(answer, dict) else 0
-        output.append(schemas.StudentSummary(name=name, answer_count=answer_count))
+        info = student_info(payload, name)
+        info["attachment_count"] = len(info.pop("attachments"))
+        output.append(schemas.StudentSummary(name=name, answer_count=answer_count, **info))
     return output
 
 
@@ -173,7 +201,7 @@ def get_student_detail(assignment_id: str, student_name: str, db: Session = Depe
     answers = payload.get("学生回答") or {}
     if not isinstance(answers, dict) or student_name not in answers:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="学生不存在")
-    return schemas.StudentDetail(name=student_name, answers=answers[student_name])
+    return schemas.StudentDetail(name=student_name, answers=answers[student_name], **student_info(payload, student_name))
 
 
 @router.put(
@@ -192,7 +220,16 @@ def update_student(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="学生不存在")
     target_name = payload.name or student_name
     if target_name != student_name:
+        if target_name in answers:
+            raise HTTPException(status_code=409, detail="学生已存在")
+        meta = data.get("student_meta") or {}
+        if student_name in meta:
+            meta[target_name] = {**meta.pop(student_name), "name": target_name}
         answers.pop(student_name, None)
+    info = attachment_info(payload.answers)
+    meta = data.setdefault("student_meta", {}).setdefault(target_name, {})
+    meta.update(has_attachment=info["has_attachment"], needs_manual_review=info["needs_manual_review"])
+    meta.pop("grading_review", None)
     answers[target_name] = payload.answers
     data["学生回答"] = answers
     result.payload_json = json.dumps(data, ensure_ascii=False)
@@ -200,7 +237,7 @@ def update_student(
     result.summary = f"{len(answers)} students"
     result.fetched_at = datetime.utcnow()
     db.commit()
-    return schemas.StudentDetail(name=target_name, answers=answers[target_name])
+    return schemas.StudentDetail(name=target_name, answers=answers[target_name], **student_info(data, target_name))
 
 
 @router.delete("/assignments/{assignment_id}/students/{student_name}")
@@ -210,6 +247,7 @@ def delete_student(assignment_id: str, student_name: str, db: Session = Depends(
     if not isinstance(answers, dict) or student_name not in answers:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="学生不存在")
     answers.pop(student_name, None)
+    (data.get("student_meta") or {}).pop(student_name, None)
     data["学生回答"] = answers
     result.payload_json = json.dumps(data, ensure_ascii=False)
     result.content_hash = hashlib.sha1(result.payload_json.encode("utf-8")).hexdigest()

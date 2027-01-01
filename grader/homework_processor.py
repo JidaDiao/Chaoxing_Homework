@@ -1,3 +1,5 @@
+import hashlib
+from pathlib import Path
 import os
 import json
 import logging
@@ -69,7 +71,9 @@ class HomeworkProcessor(IHomeworkProcessor):
         # 检查是否已存在处理好的答案文件
         target_dir = base_dir or os.getcwd()
         answers_path = os.path.join(target_dir, "student_answers_prompt.json")
-        if os.path.exists(answers_path):
+        fingerprint = hashlib.sha256(json.dumps(homework_data, sort_keys=True).encode()).hexdigest()
+        cache_key = Path(target_dir) / "student_answers_prompt.sha256"
+        if os.path.exists(answers_path) and cache_key.exists() and cache_key.read_text() == fingerprint:
             with open(answers_path, "r", encoding="utf-8") as file:
                 student_answers_prompt = json.load(file)
             logging.info("已加载现有的学生答案数据")
@@ -102,7 +106,7 @@ class HomeworkProcessor(IHomeworkProcessor):
                         student_answers_prompt[student_name] = result
                     logging.info(f"成功处理学生 {student_name} 的答案")
                 except Exception as exc:
-                    logging.error(f"处理学生 {student_name} 的答案时出错: {exc}")
+                    raise ValueError(f"处理学生 {student_name} 的答案时出错") from exc
 
         # 保存处理结果
         with open(answers_path, "w", encoding="utf-8") as json_file:
@@ -114,6 +118,7 @@ class HomeworkProcessor(IHomeworkProcessor):
                 ensure_ascii=False,
             )
 
+        cache_key.write_text(fingerprint)
         logging.info("已完成所有学生答案的处理")
         return student_answers_prompt
 
@@ -150,7 +155,11 @@ class HomeworkProcessor(IHomeworkProcessor):
         if os.path.exists(score_path):
             # 加载已存在的分数
             with open(score_path, "r", encoding="utf-8") as file:
-                student_score_final = json.load(file)
+                student_score_final = {
+                    k: v for k, v in json.load(file).items()
+                    if k in student_answers_prompt_uncorrected and isinstance(v, dict)
+                    and v.get("score") is not None and not v.get("needs_manual_review")
+                }
 
             # 如果所有学生都已评分，则不需要继续处理
             if len(student_score_final) >= len(student_answers_prompt_uncorrected):

@@ -1,11 +1,11 @@
-import re
-import json
+from .structured import grading_schema
+from .normalization import normalize_score
 import logging
 import time
-from typing import Dict, List, Any, Tuple, Optional
+from typing import Dict, List, Any, Optional
 from .interface import IScoreProcessor, IOpenAIClient
 from .llm_validation import validate_prepare_payload, validate_grade_payload
-from utils import randomselect_uncorrected, randompop_corrected, context_few_shot_learning_prompt, pop_uncorrected
+from utils import randomselect_uncorrected, randompop_corrected, context_few_shot_learning_prompt
 from threading import Lock
 
 
@@ -44,7 +44,7 @@ class ScoreProcessor(IScoreProcessor):
                  frequency_penalty_gen: float = 0.0,
                  retry_max: int = 3,
                  retry_backoff_sec: float = 1.0,
-                 score_callback=None):  # 新增回调参数
+                 score_callback=None, maximum=100):  # 新增回调参数
         """初始化分数处理器
 
         Args:
@@ -54,6 +54,7 @@ class ScoreProcessor(IScoreProcessor):
             number_prepare_min: 准备阶段的最小样本数量
             number_gen_min: 生成分数阶段的最小样本数量
         """
+        self.maximum = maximum
         self.ai_client = ai_client
         self.student_answers_prompt_uncorrected = {}
         self.student_answers_prompt_corrected = {}
@@ -123,66 +124,51 @@ class ScoreProcessor(IScoreProcessor):
         logging.info('准备上下文提示信息')
         return context_prompt
 
-    def prepare_score(self, prepare_system_prompt: List[Dict[str, str]], number: int) -> Tuple[str, List[str]]:
-        """准备参考分数和评分标准
+    def _request(self, messages, names, stage):
+        prepare = stage == "prepare"
+        try:
+            response = self.ai_client.create_completion(
+                model=self.prepare_model if prepare else self.gen_model,
+                messages=messages,
+                temperature=getattr(self, f"temperature_{stage}"),
+                max_tokens=getattr(self, f"max_tokens_{stage}"),
+                top_p=getattr(self, f"top_p_{stage}"),
+                presence_penalty=getattr(self, f"presence_penalty_{stage}"),
+                frequency_penalty=getattr(self, f"frequency_penalty_{stage}"),
+                json_schema=grading_schema(names, standard=prepare, maximum=self.maximum),
+            )
+            payload = self._extract_response_json(response)
+        except Exception as exc:
+            logging.warning("LLM %s failed: %s", stage, type(exc).__name__)
+            return None
+        validate = validate_prepare_payload if prepare else validate_grade_payload
+        validation = validate(payload, names, self.maximum)
+        if not validation.ok:
+            logging.warning("Invalid %s response: %s", stage, validation.error)
+            return {}
+        return payload
 
-        为选定的未批改答案准备参考分数和评分标准。
-        使用模型生成评分标准，并对选定的答案进行初步评分。
+    def _attempts(self):
+        for attempt in range(max(1, self.retry_max)):
+            if attempt and self.retry_backoff_sec > 0:
+                time.sleep(min(30, self.retry_backoff_sec * 2 ** (attempt - 1)))
+            yield attempt
 
-        Args:
-            prepare_system_prompt: 准备阶段的系统提示
-            number: 需要处理的答案数量
-
-        Returns:
-            生成的评分标准和已处理的学生列表
-        """
-        response_content = None
-        # 确保在评分标准为空或评分数量不符合预期时重试
-        count = 0
-        while (response_content is None or
-               len(response_content['student_scores']) != number or
-               response_content['grading_standard'] == ""):
-            self.student_score_final = {}
+    def prepare_score(self, prepare_system_prompt: List[Dict[str, str]], number: int) -> str:
+        number = min(number, len(self.student_answers_prompt_uncorrected))
+        for attempt in self._attempts():
+            if attempt and attempt % 2 == 0 and number > self.number_prepare_min:
+                number -= 1
             selected_dict_uncorrected, selected_keys = randomselect_uncorrected(
                 self.student_answers_prompt_uncorrected, number
             )
-            context_prompt = self.context_prepare_prompt(
-                selected_dict_uncorrected, prepare_system_prompt, number
-            )
-            response = self.ai_client.create_completion(
-                model=self.prepare_model,
-                messages=context_prompt,
-                temperature=self.temperature_prepare,
-                max_tokens=self.max_tokens_prepare,
-                top_p=self.top_p_prepare,
-                presence_penalty=self.presence_penalty_prepare,
-                frequency_penalty=self.frequency_penalty_prepare,
-            )
-            response_content = self._extract_response_json(response)
-            if response_content is None:
-                count += 1
-                if count % 2 == 0 and number > self.number_prepare_min:
-                    number -= 1
-                if self.retry_max and count >= self.retry_max:
-                    raise RuntimeError("准备阶段重试次数已耗尽")
-                if self.retry_backoff_sec > 0:
-                    time.sleep(self.retry_backoff_sec)
-                continue
+            prompt = self.context_prepare_prompt(selected_dict_uncorrected, prepare_system_prompt, number)
+            response_content = self._request(prompt, selected_keys, "prepare")
+            if response_content:
+                break
+        else:
+            raise RuntimeError("准备阶段重试次数已耗尽")
 
-            validation = validate_prepare_payload(response_content, selected_keys)
-            if not validation.ok:
-                logging.warning("Prepare payload validation failed: %s", validation.error)
-                response_content = None
-            count += 1
-            if count % 2 == 0 and number > self.number_prepare_min:
-                number -= 1
-            if response_content is None:
-                if self.retry_max and count >= self.retry_max:
-                    raise RuntimeError("准备阶段重试次数已耗尽")
-                if self.retry_backoff_sec > 0:
-                    time.sleep(self.retry_backoff_sec)
-
-        logging.info(response_content)
         student_scores = response_content['student_scores']
         grading_standard = response_content['grading_standard']
 
@@ -225,11 +211,10 @@ class ScoreProcessor(IScoreProcessor):
             selected_dict_uncorrected: 选定的未批改答案
             few_shot_learning_system_prompt: 少样本学习系统提示
         """
-        student_scores = None
-
-        count = 0
-        while student_scores is None:
-            # 大模型打分出错了，需要重新生成
+        invalid_output = False
+        for attempt in self._attempts():
+            if attempt and attempt % 2 == 0 and number_gen > self.number_gen_min:
+                number_gen -= 1
             with self.lock:
                 corrected_snapshot = dict(self.student_answers_prompt_corrected)
             selected_dict_corrected = {}
@@ -244,46 +229,28 @@ class ScoreProcessor(IScoreProcessor):
                 selected_dict_corrected,
                 few_shot_learning_system_prompt,
             )
-            response = self.ai_client.create_completion(
-                model=self.gen_model,
-                messages=context_prompt,
-                temperature=self.temperature_gen,
-                max_tokens=self.max_tokens_gen,
-                top_p=self.top_p_gen,
-                presence_penalty=self.presence_penalty_gen,
-                frequency_penalty=self.frequency_penalty_gen,
-            )
-            response_content = self._extract_response_json(response)
-            if response_content is None:
-                count += 1
-                if count % 2 == 0 and number_gen > self.number_gen_min:
-                    number_gen -= 1
-                if self.retry_max and count >= self.retry_max:
-                    raise RuntimeError("评分阶段重试次数已耗尽")
-                if self.retry_backoff_sec > 0:
-                    time.sleep(self.retry_backoff_sec)
-                continue
-
-            validation = validate_grade_payload(
-                response_content,
-                list(selected_dict_uncorrected.keys()),
-            )
-            if not validation.ok:
-                logging.warning("Grade payload validation failed: %s", validation.error)
-                count += 1
-                if count % 2 == 0 and number_gen > self.number_gen_min:
-                    number_gen -= 1
-                if self.retry_max and count >= self.retry_max:
-                    raise RuntimeError("评分阶段重试次数已耗尽")
-                if self.retry_backoff_sec > 0:
-                    time.sleep(self.retry_backoff_sec)
-                continue
-
-            student_scores = response_content.get('student_scores')
-            logging.info(student_scores)
-            count += 1
-            if count % 2 == 0 and number_gen > self.number_gen_min:
-                number_gen -= 1  # 可能是参考样本太多了导致提示词过长了
+            payload = self._request(context_prompt, list(selected_dict_uncorrected), "gen")
+            invalid_output |= payload == {}
+            if payload:
+                student_scores = payload["student_scores"]
+                break
+        else:
+            items = list(selected_dict_uncorrected.items())
+            if not invalid_output or not items:
+                raise RuntimeError("评分阶段重试次数已耗尽")
+            if len(items) == 1:
+                name = items[0][0]
+                with self.lock:
+                    self.student_score_final[name] = {
+                        "score": None, "needs_manual_review": True, "scoring_criteria": "模型输出校验失败，需人工核验",
+                    }
+                    if self.score_callback:
+                        self.score_callback(self.student_score_final.copy(), [name])
+                return
+            half = len(items) // 2
+            for batch in (items[:half], items[half:]):
+                self.gen_score(number_gen, dict(batch), few_shot_learning_system_prompt)
+            return
 
         with self.lock:
             for _, (key, value) in enumerate(student_scores.items()):
@@ -308,32 +275,7 @@ class ScoreProcessor(IScoreProcessor):
         
 
 
-    def normalize_score(self, student_scores: Dict[str, float], normalized_min: float = 60,
-                        normalized_max: float = 85, original_min: float = 20,
-                        original_max: float = 90) -> Dict[str, float]:
-        """对学生成绩进行归一化处理
-
-        将原始分数进行归一化处理，对特殊分数区间的成绩进行特殊处理。
-
-        Args:
-            student_scores: 包含学生最终成绩的字典
-            normalized_min: 归一化后的最小分数
-            normalized_max: 归一化后的最大分数
-            original_min: 原始成绩的最小值
-            original_max: 原始成绩的最大值
-
-        Returns:
-            归一化处理后的成绩字典
-        """
-        def scale_score(score):
-            # 对于原始分数特别高或者特别低的，直接返回原始分数，中间那些捞一手（基本上缩放后的分数都比原分数高很多）
-            if score < original_min or score > original_max:
-                return score
-            else:
-                # 对其他分数进行缩放
-                return score / 100 * (normalized_max - normalized_min) + normalized_min
-
-        return {name: scale_score(score) for name, score in student_scores.items()}
+    normalize_score = staticmethod(normalize_score)
 
     def get_final_scores(self) -> Dict[str, Any]:
         """获取最终分数

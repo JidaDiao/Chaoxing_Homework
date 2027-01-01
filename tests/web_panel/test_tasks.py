@@ -1,56 +1,40 @@
-from fastapi.testclient import TestClient
-from web_panel.main import app
-from web_panel import crud, schemas, database, models
-import json
-import pytest
-from datetime import datetime, timedelta
+from web_panel import database, models
+from web_panel.main import startup_event
 
-@pytest.fixture
-def client():
-    with TestClient(app) as c:
-        yield c
 
 def test_task_lifecycle(client):
-    db = database.SessionLocal()
-    
-    # 1. Login
-    test_user = "taskadmin"
-    test_pass = "taskpass"
-    existing = crud.get_user(db, test_user)
-    if not existing:
-        crud.create_user(db, schemas.UserCreate(username=test_user, password=test_pass))
-    
-    login_res = client.post("/token", data={"username": test_user, "password": test_pass})
-    token = login_res.json()["access_token"]
-    headers = {"Authorization": f"Bearer {token}"}
-    
-    # 2. Start Task
-    res = client.post("/tasks/", headers=headers, json={"type": "crawl"})
+    res = client.post("/tasks/", json={"type": "crawl"})
     assert res.status_code == 202
     task = res.json()
-    assert task["type"] == "crawl"
-    assert task["status"] == "running"
-    task_id = task["id"]
-    
-    # 3. Try to start another (should fail)
-    res = client.post("/tasks/", headers=headers, json={"type": "grade"})
-    assert res.status_code == 409
-    
-    # 4. List Tasks
-    res = client.get("/tasks/", headers=headers)
-    assert res.status_code == 200
-    tasks = res.json()
-    assert len(tasks) > 0
-    found = any(t["id"] == task_id for t in tasks)
-    assert found
-    
-    # 5. Stream Logs (Mock test - just check connection)
-    # StreamingResponse is hard to test fully with TestClient but we can check if it returns
-    with client.stream("GET", f"/tasks/{task_id}/logs", headers=headers) as response:
-        assert response.status_code == 200
-        # Just read a bit
-        for line in response.iter_lines():
-            if line:
-                break
-    
-    db.close()
+    assert task["type"] == "crawl" and task["status"] == "running"
+    queued = client.post("/tasks/", json={"type": "grade"})
+    assert queued.status_code == 202 and queued.json()["status"] == "pending"
+    assert any(t["id"] == task["id"] for t in client.get("/tasks/").json())
+    stream = client.get(f"/tasks/{task['id']}/logs")
+    assert stream.status_code == 200 and "text/event-stream" in stream.headers["content-type"]
+    client.portal.call(_finish_tasks)
+
+
+async def _finish_tasks():
+    import asyncio
+    from web_panel.services.task_manager import task_manager
+
+    while task_manager._task_futures:
+        await asyncio.wait_for(asyncio.gather(*task_manager._task_futures.values()), timeout=5)
+
+
+def test_restart_recovers_running_tasks(client):
+    with database.SessionLocal() as db:
+        records = [
+            models.Task(type="grade"),
+            models.CrawlJob(user_id=1, selection_json="{}"),
+            models.CrawlJobItem(job_id="j", assignment_id="a"),
+        ]
+        for row in records:
+            row.status = "running"
+        db.add_all(records)
+        db.commit()
+        startup_event()
+        for row in records:
+            db.refresh(row)
+            assert row.status == "failed" and row.error_message == "服务重启导致任务中断"

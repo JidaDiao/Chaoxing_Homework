@@ -1,5 +1,6 @@
 from sqlalchemy import Boolean, Column, Integer, String, DateTime, Text, ForeignKey, LargeBinary
 from sqlalchemy.sql import func
+from sqlalchemy.orm import synonym
 from .database import Base
 import uuid
 
@@ -115,6 +116,7 @@ class CrawlJobItem(Base):
     status = Column(String, nullable=False)
     attempt_count = Column(Integer, nullable=False, default=0)
     last_error = Column(Text, nullable=True)
+    error_message = synonym("last_error")
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 class CrawlResult(Base):

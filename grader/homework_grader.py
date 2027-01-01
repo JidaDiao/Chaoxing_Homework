@@ -9,11 +9,13 @@ from typing import Dict, List, Any, Optional, Callable
 
 from .interface import IHomeworkGrader
 from .file_manager import FileManager
+from .grading_plan import GradingPlan
+from .normalization import normalize_score
 from .score_processor_v2 import ScoreProcessorV2, GradingError
 from .score_processor import ScoreProcessor
 from .message_builder import MessageBuilder
 from .homework_processor import HomeworkProcessor
-from .llm_client import LLMClient
+from .llm_client import LLMClient, LLMError
 from .completions_client import CompletionsClient
 from utils import randomselect_uncorrected, pop_uncorrected
 
@@ -140,7 +142,16 @@ class HomeworkGrader(IHomeworkGrader):
         logging.info("当前正在改: %s", base_dir)
 
         answer_path = os.path.join(base_dir, "answer.json")
-        homework_data = self.file_manager.import_json_file(answer_path)
+        payload = self.file_manager.import_json_file(answer_path)
+        plan = GradingPlan(payload)
+        # Keep intermediate subjective marks separate from final platform totals on resume.
+        workspace = os.path.join(base_dir, ".subjective") if plan.platform_scale else base_dir
+        os.makedirs(workspace, exist_ok=True)
+        scores = self._grade_subjective(plan.model_input(), workspace, context_mode) if plan.answers else {}
+        self._save_results(plan, scores, base_dir)
+
+    def _grade_subjective(self, homework_data, base_dir, context_mode):
+        homework_dir = os.path.dirname(base_dir) if os.path.basename(base_dir) == ".subjective" else base_dir
 
         student_answers_prompt_uncorrected = self.homework_processor.process_student_answers(
             homework_data, self.message_builder, base_dir=base_dir
@@ -157,6 +168,8 @@ class HomeworkGrader(IHomeworkGrader):
         )
         homework_id = self._resolve_homework_id(homework_dir, homework_data)
         homework_total = self._count_homework_students(homework_data)
+        if not student_answers_prompt_uncorrected:
+            return student_score_final
         if student_score_final:
             self._update_homework_progress(
                 homework_dir,
@@ -175,7 +188,7 @@ class HomeworkGrader(IHomeworkGrader):
             homework_total,
         )
         if backend == "completions":
-            self._run_completions_flow(
+            scores = self._run_completions_flow(
                 homework_data,
                 student_answers_prompt_uncorrected,
                 student_answers_prompt_corrected,
@@ -192,7 +205,7 @@ class HomeworkGrader(IHomeworkGrader):
                 "running",
                 "完成",
             )
-            return
+            return scores
 
         fallback_uncorrected = copy.deepcopy(student_answers_prompt_uncorrected)
         fallback_corrected = copy.deepcopy(student_answers_prompt_corrected)
@@ -209,6 +222,12 @@ class HomeworkGrader(IHomeworkGrader):
                 concurrency=self._resolve_score_concurrency(context_mode),
                 prepare_system_prompt=getattr(self.config, "prepare_system_prompt", ""),
                 on_score_update=score_callback,
+                maximum=homework_data["maximum"],
+                temperature_prepare=getattr(self.config, "temperature_prepare", 0.3),
+                temperature_gen=getattr(self.config, "temperature_gen", 0.5),
+                max_tokens_prepare=getattr(self.config, "max_tokens_prepare", 4096),
+                max_tokens_gen=getattr(self.config, "max_tokens_gen", 4096),
+                retry_backoff_sec=getattr(self.config, "retry_backoff_sec", 1.0),
             )
             retry_max = getattr(self.config, "retry_max", 0)
             if retry_max:
@@ -279,13 +298,15 @@ class HomeworkGrader(IHomeworkGrader):
                         )
 
                 if prepare_error:
-                    raise prepare_error
+                    # A malformed sample should not prevent splitting the full class into batches.
+                    standard = score_processor.generate_grading_standard_only()
+                    self.file_manager.save_grading_standard(standard, base_dir=base_dir)
 
             self._grade_remaining_homework(score_processor, base_dir)
-            self._save_results(score_processor, base_dir)
-        except GradingError as exc:
+            scores = score_processor.get_final_scores()
+        except (GradingError, LLMError) as exc:
             logging.error("Responses flow failed, fallback to completions: %s", exc)
-            self._run_completions_flow(
+            scores = self._run_completions_flow(
                 homework_data,
                 fallback_uncorrected,
                 fallback_corrected,
@@ -303,6 +324,8 @@ class HomeworkGrader(IHomeworkGrader):
             "running",
             "完成",
         )
+
+        return scores
 
     def _resolve_homework_id(self, homework_dir: str, homework_data: Dict[str, Any]) -> str:
         homework_id = None
@@ -368,9 +391,7 @@ class HomeworkGrader(IHomeworkGrader):
 
     def _resolve_batch_size(self) -> int:
         batch_size = getattr(self.config, "llm_batch_size", 0)
-        if batch_size:
-            return batch_size
-        return max(3, min(5, self.config.number_gen_max))
+        return max(1, min(20, int(batch_size or self.config.number_gen_max)))
 
     def _resolve_fewshot_count(self) -> int:
         max_gen = int(getattr(self.config, "number_gen_max", 1) or 1)
@@ -470,8 +491,9 @@ class HomeworkGrader(IHomeworkGrader):
         grading_standard: Optional[str],
         base_dir: str,
         score_callback: Callable[[Dict[str, Any], List[str]], None],
-    ) -> None:
+    ) -> Dict[str, Any]:
         score_processor = ScoreProcessor(
+            maximum=homework_data["maximum"],
             ai_client=self.completions_client,
             prepare_model=self.config.prepare_model,
             gen_model=self.config.gen_model,
@@ -498,14 +520,7 @@ class HomeworkGrader(IHomeworkGrader):
         )
 
         if not student_answers_prompt_uncorrected:
-            if not student_score_final:
-                self.file_manager.save_score_results(
-                    {},
-                    base_dir=base_dir,
-                )
-            else:
-                self._save_results(score_processor, base_dir)
-            return
+            return student_score_final
 
         if student_answers_prompt_uncorrected and not grading_standard:
             sample_number = self._resolve_sample_size(
@@ -566,7 +581,7 @@ class HomeworkGrader(IHomeworkGrader):
                 )
                 pop_uncorrected(student_answers_prompt_uncorrected, batch_keys)
 
-        self._save_results(score_processor, base_dir)
+        return score_processor.get_final_scores()
 
 
     def _grade_remaining_homework(self, score_processor: ScoreProcessorV2, base_dir: str) -> None:
@@ -585,43 +600,21 @@ class HomeworkGrader(IHomeworkGrader):
         except GradingError as exc:
             logging.error("Batch grading failed: %s", exc)
             raise
-            raise
 
 
-    def _save_results(self, score_processor: ScoreProcessorV2, base_dir: str) -> None:
-        """保存批改结果
-
-        将最终分数保存到文件中，并根据配置决定是否进行分数归一化。
-        """
-        student_score_final = score_processor.get_final_scores()
-
-        # 提取分数
-        student_score_to_save = {}
-        for _, (key, value) in enumerate(student_score_final.items()):
-            student_score_to_save[key] = value['score']
-
-        # 是否需要归一化分数
-        if self.config.pulling_students_up:
-            normalized_scores = score_processor.normalize_score(
-                student_score_to_save,
-                normalized_min=self.config.normalized_min,
-                normalized_max=self.config.normalized_max,
-                original_min=self.config.original_min,
-                original_max=self.config.original_max,
+    def _save_results(self, plan, scores, base_dir):
+        details = plan.combine(scores)
+        grades = {name: item["score"] for name, item in details.items() if item["score"] is not None}
+        if not plan.platform_scale and self.config.pulling_students_up:
+            grades = normalize_score(
+                grades, self.config.normalized_min, self.config.normalized_max,
+                self.config.original_min, self.config.original_max,
             )
-            self.file_manager.save_grades(normalized_scores, base_dir=base_dir)
-
-            # 保存归一化后的分数
-            self.file_manager.save_json_file(
-                normalized_scores,
-                os.path.join(base_dir, "normalized_student_score.json"),
+        self.file_manager.save_score_results(details, base_dir=base_dir)
+        self.file_manager.save_json_file(grades, os.path.join(base_dir, "normalized_student_score.json"))
+        if grades:
+            self.file_manager.save_grades(
+                {name: {**item, "score": grades.get(name)} for name, item in details.items()},
+                base_dir=base_dir, student_meta=plan.meta,
+                write_grading_comments=getattr(self.config, "write_grading_comments", True),
             )
-        else:
-            # 直接保存原始分数
-            self.file_manager.save_grades(student_score_to_save, base_dir=base_dir)
-
-        # 保存原始评分结果
-        self.file_manager.save_score_results(
-            student_score_final,
-            base_dir=base_dir,
-        )

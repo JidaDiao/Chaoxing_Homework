@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import AsyncIterator, Dict, List, Optional
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
@@ -24,12 +24,26 @@ class BrowserManager:
         self._playwright: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
         self._shared_cookies: List[Dict] = []
+        self._lifecycle_lock = asyncio.Lock()
+        self.generation = 0
         self._context_semaphore = asyncio.Semaphore(max_contexts)
 
+    def is_alive(self) -> bool:
+        return bool(self._browser and self._browser.is_connected())
+
     async def start(self) -> None:
-        """Start Playwright and launch a browser instance."""
-        if self._playwright or self._browser:
-            return
+        async with self._lifecycle_lock:
+            if not self.is_alive():
+                await self._launch()
+
+    async def restart(self, failed_generation: int | None = None) -> None:
+        async with self._lifecycle_lock:
+            if failed_generation is not None and self.generation != failed_generation and self.is_alive():
+                return
+            await self._launch()
+
+    async def _launch(self) -> None:
+        await self._close()
         self._playwright = await async_playwright().start()
         launch_options: Dict[str, object] = {
             "headless": self.headless,
@@ -41,18 +55,32 @@ class BrowserManager:
         }
         if self.download_path:
             launch_options["downloads_path"] = self.download_path
-        self._browser = await self._playwright.chromium.launch(**launch_options)
-        logging.info("Playwright browser started (headless=%s)", self.headless)
+        try:
+            try:
+                self._browser = await self._playwright.chromium.launch(**launch_options)
+            except Exception as exc:
+                if not isinstance(exc, FileNotFoundError) and "executable doesn't exist" not in str(exc).lower():
+                    raise
+                logging.warning("Playwright Chromium missing, trying system Chrome")
+                self._browser = await self._playwright.chromium.launch(channel="chrome", **launch_options)
+        except BaseException:
+            await self._close()
+            raise
+        self.generation += 1
 
     async def stop(self) -> None:
-        """Close browser and stop Playwright."""
-        if self._browser:
-            await self._browser.close()
-            self._browser = None
-        if self._playwright:
-            await self._playwright.stop()
-            self._playwright = None
-        logging.info("Playwright browser stopped")
+        async with self._lifecycle_lock:
+            await self._close()
+
+    async def _close(self) -> None:
+        browser, self._browser = self._browser, None
+        driver, self._playwright = self._playwright, None
+        if browser:
+            with suppress(Exception):
+                await browser.close()
+        if driver:
+            with suppress(Exception):
+                await driver.stop()
 
     async def __aenter__(self) -> "BrowserManager":
         await self.start()
@@ -76,12 +104,13 @@ class BrowserManager:
             raise RuntimeError("Browser is not started")
         async with self._context_semaphore:
             context = await self._create_context()
-            if with_cookies and self._shared_cookies:
-                await context.add_cookies(self._shared_cookies)
             try:
+                if with_cookies and self._shared_cookies:
+                    await context.add_cookies(self._shared_cookies)
                 yield context
             finally:
-                await context.close()
+                with suppress(Exception):
+                    await context.close()
 
     async def _create_context(self) -> BrowserContext:
         """Create a browser context with defaults configured."""

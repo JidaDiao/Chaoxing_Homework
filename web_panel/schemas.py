@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, Any, List, Union
 from datetime import datetime
 
@@ -12,8 +12,7 @@ class User(UserBase):
     id: int
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class ConfigBase(BaseModel):
     key: str
@@ -30,10 +29,11 @@ class ConfigUpdate(BaseModel):
     value: Any
 
 class Config(ConfigBase):
+    is_secret: bool = False
+    configured: bool = False
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class TaskBase(BaseModel):
     type: str
@@ -49,8 +49,7 @@ class Task(TaskBase):
     log_path: Optional[str] = None
     error_message: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class TaskResult(BaseModel):
     task_id: str
@@ -208,18 +207,18 @@ class Course(BaseModel):
     name: str
     course_url: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class CourseClass(BaseModel):
     id: str
     course_id: str
     name: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class Assignment(BaseModel):
+    manual_review_count: Optional[int] = 0
+    has_attachment_manual_review: Optional[bool] = False
     id: str
     class_id: str
     title: str
@@ -231,8 +230,7 @@ class Assignment(BaseModel):
     uploaded_at: Optional[datetime] = None
     upload_error: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class CourseUpdate(BaseModel):
     name: Optional[str] = None
@@ -257,14 +255,21 @@ class UploadRecord(BaseModel):
     error_message: Optional[str] = None
     attempt_no: int
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class StudentSummary(BaseModel):
+    student_id: Optional[str] = None
+    has_attachment: bool = False
+    needs_manual_review: bool = False
+    attachment_count: int = 0
     name: str
     answer_count: int
 
 class StudentDetail(BaseModel):
+    student_id: Optional[str] = None
+    has_attachment: bool = False
+    needs_manual_review: bool = False
+    attachments: List[dict] = Field(default_factory=list)
     name: str
     answers: dict
 
@@ -290,8 +295,7 @@ class CrawlJob(BaseModel):
     end_time: Optional[datetime] = None
     error_message: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class CrawlJobItem(BaseModel):
     id: str
@@ -302,8 +306,7 @@ class CrawlJobItem(BaseModel):
     last_error: Optional[str] = None
     updated_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class CrawlJobProgress(BaseModel):
     job_id: str

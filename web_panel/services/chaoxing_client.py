@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import json
+import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -134,7 +135,7 @@ class ChaoxingClient:
             latest = self._latest_timestamp(cached, "fetched_at")
             if self._is_timestamp_fresh(latest, session.updated_at):
                 return [schemas.Course.model_validate(item) for item in cached]
-        cookies = json.loads(session.cookies_json)
+        cookies = crud.session_cookies(session)
         courses = await self._fetch_courses_with_cookies(cookies)
         if not courses:
             courses = self._fallback_courses_from_config()
@@ -163,7 +164,7 @@ class ChaoxingClient:
         course = crud.get_course(db, course_id)
         if not course or not course.course_url:
             raise ValueError("课程链接不存在，无法获取班级列表")
-        cookies = json.loads(session.cookies_json)
+        cookies = crud.session_cookies(session)
         classes = await self._fetch_classes(course.course_url, cookies)
         stored = []
         for class_id, name in classes:
@@ -194,29 +195,14 @@ class ChaoxingClient:
         course = crud.get_course(db, class_item.course_id)
         if not course or not course.course_url:
             raise ValueError("课程链接不存在，无法获取作业列表")
-        cookies = json.loads(session.cookies_json)
+        cookies = crud.session_cookies(session)
         assignments = await self._fetch_assignments(
             course.course_url,
             class_id,
             cookies,
         )
-        assignments = self._filter_assignments_by_pending(assignments)
-        crud.delete_assignments_by_class(db, class_id)
-        stored = []
-        for assignment in assignments:
-            stored.append(
-                crud.upsert_assignment(
-                    db,
-                    assignment_id=assignment["id"],
-                    class_id=class_id,
-                    title=assignment["title"],
-                    status=assignment["status"],
-                    due_at=assignment["due_at"],
-                    review_url=assignment["review_url"],
-                    pending_count=assignment.get("pending_count"),
-                )
-            )
-        crud.upsert_assignment_cache(db, class_id)
+        stored = crud.refresh_assignments(db, class_id, assignments)
+        stored = self._filter_cached_assignments_by_pending(stored)
         return [schemas.Assignment.model_validate(item) for item in stored]
 
     async def refresh_all(self, db, user_id: int) -> Dict[str, object]:
@@ -230,16 +216,17 @@ class ChaoxingClient:
         assignment_count = 0
         errors: List[str] = []
 
-        cookies = json.loads(session.cookies_json)
+        cookies = crud.session_cookies(session)
         max_workers = self._resolve_max_workers()
         browser = self._create_browser(max_contexts=max_workers)
         browser.set_cookies(cookies)
         await browser.start()
         try:
             class_results = await self._fetch_classes_concurrent(courses, browser, max_workers)
-            course_url_map = {course.id: course.course_url for course in courses}
+            list_urls = {}
             class_records: List[Tuple[str, str, str]] = []
-            for course_id, classes, error in class_results:
+            for course_id, list_url, classes, error in class_results:
+                list_urls[course_id] = list_url
                 if error:
                     errors.append(f"课程 {course_id} 班级刷新失败: {error}")
                     continue
@@ -249,27 +236,18 @@ class ChaoxingClient:
             class_count = len(class_records)
 
             assignment_results = await self._fetch_assignments_concurrent(
-                class_records, course_url_map, browser, max_workers
+                class_records, list_urls, browser, max_workers
             )
             for class_id, assignments, error in assignment_results:
                 if error:
                     errors.append(f"班级 {class_id} 作业刷新失败: {error}")
                     continue
-                filtered = self._filter_assignments_by_pending(assignments)
-                crud.delete_assignments_by_class(db, class_id)
-                for assignment in filtered:
-                    crud.upsert_assignment(
-                        db,
-                        assignment_id=assignment["id"],
-                        class_id=class_id,
-                        title=assignment["title"],
-                        status=assignment["status"],
-                        due_at=assignment["due_at"],
-                        review_url=assignment["review_url"],
-                        pending_count=assignment.get("pending_count"),
-                    )
-                crud.upsert_assignment_cache(db, class_id)
-                assignment_count += len(filtered)
+                try:
+                    crud.refresh_assignments(db, class_id, assignments)
+                except (ValueError, KeyError) as exc:
+                    errors.append(f"班级 {class_id} 作业数据无效: {exc}")
+                    continue
+                assignment_count += len(self._filter_assignments_by_pending(assignments))
         finally:
             await browser.stop()
 
@@ -479,10 +457,14 @@ class ChaoxingClient:
 
     def _parse_courses(self, html: str, base_url: str) -> List[Tuple[str, str, Optional[str]]]:
         soup = BeautifulSoup(html, "html.parser")
+        def course_name(node):
+            title = node.get("title") or " ".join(node.stripped_strings)
+            return re.sub(r"[【\[（(]?(?:已结课|未开始|进行中|已结束|已开课)[】\]）)]?", "", title).strip()
+
         found: List[Tuple[str, str, Optional[str]]] = []
         for element in soup.select("[data-courseid], [data-course-id]"):
             course_id = element.get("data-courseid") or element.get("data-course-id")
-            name = element.get("title") or element.get_text(strip=True)
+            name = course_name(element)
             href = element.get("href")
             if course_id and name:
                 found.append((course_id, name, urljoin(base_url, href) if href else None))
@@ -493,13 +475,13 @@ class ChaoxingClient:
             course_id = query.get("courseId") or query.get("courseid")
             if not course_id:
                 continue
-            name = link.get("title") or link.get_text(strip=True)
+            name = course_name(link)
             if name:
                 found.append((course_id[0], name, href))
 
         unique: Dict[str, Tuple[str, str, Optional[str]]] = {}
         for course_id, name, href in found:
-            if course_id not in unique:
+            if course_id not in unique or (href and not unique[course_id][2]):
                 unique[course_id] = (course_id, name, href)
         return list(unique.values())
 
@@ -515,9 +497,7 @@ class ChaoxingClient:
 
     def _construct_class_url(self, base_url: str, class_id: str) -> str:
         if "selectClassid=" in base_url:
-            import re
-
-            return re.sub(r"selectClassid=\\d+", f"selectClassid={class_id}", base_url)
+            return re.sub(r"selectClassid=\d+", f"selectClassid={class_id}", base_url)
         separator = "&" if "?" in base_url else "?"
         return f"{base_url}{separator}selectClassid={class_id}"
 
@@ -646,29 +626,26 @@ class ChaoxingClient:
         self,
         browser: BrowserManager,
         course_url: str,
-    ) -> List[Tuple[str, str]]:
+    ) -> Tuple[str, List[Tuple[str, str]]]:
         async with browser.new_context() as context:
             page = await context.new_page()
             client = CrawlerClient(page)
             list_url = await self._resolve_homework_list_url(client, course_url)
             if not list_url:
-                return []
+                raise ValueError("课程作业链接不存在")
             html = await client.fetch_html(list_url)
             class_map = self._parse_class_id_map(html)
-            return [(class_id, name) for name, class_id in class_map.items()]
+            return list_url, [(class_id, name) for name, class_id in class_map.items()]
 
     async def _fetch_assignments_with_browser(
         self,
         browser: BrowserManager,
-        course_url: str,
+        list_url: str,
         class_id: str,
     ) -> List[Dict[str, Optional[str]]]:
         async with browser.new_context() as context:
             page = await context.new_page()
             client = CrawlerClient(page)
-            list_url = await self._resolve_homework_list_url(client, course_url)
-            if not list_url:
-                return []
             class_url = self._construct_class_url(list_url, class_id)
             return await self._parse_assignment_pages(client, class_url)
 
@@ -677,18 +654,18 @@ class ChaoxingClient:
         courses: List[schemas.Course],
         browser: BrowserManager,
         max_workers: int,
-    ) -> List[Tuple[str, List[Tuple[str, str]], Optional[str]]]:
+    ) -> List[Tuple[str, Optional[str], List[Tuple[str, str]], Optional[str]]]:
         semaphore = asyncio.Semaphore(max_workers)
 
         async def run(course: schemas.Course):
             if not course.course_url:
-                return (course.id, [], "课程链接不存在")
+                return (course.id, None, [], "课程链接不存在")
             async with semaphore:
                 try:
-                    data = await self._fetch_classes_with_browser(browser, course.course_url)
-                    return (course.id, data, None)
+                    list_url, data = await self._fetch_classes_with_browser(browser, course.course_url)
+                    return (course.id, list_url, data, None)
                 except Exception as exc:
-                    return (course.id, [], str(exc))
+                    return (course.id, None, [], str(exc))
 
         tasks = [asyncio.create_task(run(course)) for course in courses]
         return await asyncio.gather(*tasks)
@@ -696,7 +673,7 @@ class ChaoxingClient:
     async def _fetch_assignments_concurrent(
         self,
         class_records: List[Tuple[str, str, str]],
-        course_url_map: Dict[str, Optional[str]],
+        list_urls: Dict[str, Optional[str]],
         browser: BrowserManager,
         max_workers: int,
     ) -> List[Tuple[str, List[Dict[str, Optional[str]]], Optional[str]]]:
@@ -704,13 +681,13 @@ class ChaoxingClient:
 
         async def run(record: Tuple[str, str, str]):
             class_id, course_id, _name = record
-            course_url = course_url_map.get(course_id)
-            if not course_url:
+            list_url = list_urls.get(course_id)
+            if not list_url:
                 return (class_id, [], "课程链接不存在")
             async with semaphore:
                 try:
                     data = await self._fetch_assignments_with_browser(
-                        browser, course_url, class_id
+                        browser, list_url, class_id
                     )
                     return (class_id, data, None)
                 except Exception as exc:

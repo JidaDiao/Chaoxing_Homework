@@ -13,17 +13,7 @@ class DBConfigProvider:
         db = database.SessionLocal()
         try:
             config = crud.get_config(db, key)
-            if config:
-                import json
-                try:
-                    return json.loads(config.value)
-                except:
-                    # Fallback for non-JSON strings if any crept in
-                    return config.value 
-            return default
-        except Exception as e:
-            print(f"Error fetching config {key}: {e}")
-            return default
+            return crud.config_value(config) if config else default
         finally:
             db.close()
     

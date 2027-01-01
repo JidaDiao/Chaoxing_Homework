@@ -352,7 +352,7 @@ class OpenAIClient(IOpenAIClient):
                                 # 尝试解析嵌套对象
                                 obj_value = json.loads(self._fix_common_json_issues(v))
                                 manual_scores[key] = obj_value
-                            except:
+                            except (ValueError, TypeError):
                                 manual_scores[key] = v
                         else:
                             # 去除引号

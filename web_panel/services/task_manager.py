@@ -19,12 +19,12 @@ from .. import models, schemas, crud, database
 from ..config_provider import config_provider
 from .logger import task_logger, QueueHandler
 from core.browser import BrowserManager
-from crawler.processor import HomeworkProcessor
+from core.homework import merge_results, student_info
+from crawler.processor import HomeworkProcessor, UploadUnconfirmed
 from grader.file_manager import FileManager
 
 # Import real system components
 import sys
-from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent))
 
 from crawler.crawler import ChaoxingCrawler
@@ -94,7 +94,7 @@ class TaskManager:
             return await self._queue_task(db, task_type, assignment_id)
 
     def _attach_log_handlers(self, task_id: str) -> Tuple[List[logging.Handler], str]:
-        log_dir = Path("logs")
+        log_dir = Path(os.getenv("LOG_DIR", "logs"))
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = str(log_dir / f"task-{task_id}.log")
         queue = task_logger.create_queue(task_id)
@@ -408,7 +408,7 @@ class TaskManager:
                     ctx = copy_context()
                     await loop.run_in_executor(self._blocking_executor, ctx.run, grader.run)
                     if assignment_id:
-                        self._set_assignment_graded(assignment_id, True)
+                        self._set_assignment_graded(assignment_id, True, workspace)
                 elif task_type == "upload":
                     if not assignment_id:
                         raise ValueError("缺少作业ID")
@@ -462,7 +462,7 @@ class TaskManager:
             task_context_id.reset(token)
             await self._start_next_pending()
 
-    def _set_assignment_graded(self, assignment_id: str, graded: bool) -> None:
+    def _set_assignment_graded(self, assignment_id: str, graded: bool, workspace: Optional[Path] = None) -> None:
         db = database.SessionLocal()
         try:
             assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
@@ -470,16 +470,21 @@ class TaskManager:
                 assignment.status = "graded" if graded else "ungraded"
             result = crud.get_latest_crawl_result_by_assignment(db, assignment_id)
             if result:
-                try:
-                    payload = json.loads(result.payload_json)
-                except Exception:
-                    payload = {}
-                if not isinstance(payload, dict):
-                    payload = {}
+                payload = json.loads(result.payload_json)
+                if workspace is not None:
+                    source = FileManager.import_json_file(str(workspace / "answer.json"))
+                    if any(source.get(k) != payload.get(k) for k in ("题目", "学生回答", "student_meta")):
+                        raise RuntimeError("批改期间答卷已更新，请重新批改")
+                    details = FileManager.import_json_file(str(workspace / "original_student_score.json"))
+                    meta = payload.setdefault("student_meta", {})
+                    for name, detail in details.items():
+                        if detail.get("needs_manual_review"):
+                            meta.setdefault(name, {})["grading_review"] = True
+                        elif name in meta:
+                            meta[name].pop("grading_review", None)
                 payload["graded"] = bool(graded)
                 result.payload_json = json.dumps(payload, ensure_ascii=False)
                 result.content_hash = hashlib.sha1(result.payload_json.encode("utf-8")).hexdigest()
-                result.fetched_at = datetime.utcnow()
                 answers = payload.get("学生回答") if isinstance(payload, dict) else None
                 if isinstance(answers, dict):
                     result.summary = f"{len(answers)} students"
@@ -604,7 +609,16 @@ class TaskManager:
             else:
                 adjusted[student] = min(current, amount)
 
-        FileManager.save_grades(adjusted, base_dir=str(template_path.parent))
+        metadata = {}
+        if db is not None:
+            crawl = crud.get_latest_crawl_result_by_assignment(db, assignment_id)
+            if crawl:
+                data = json.loads(crawl.payload_json)
+                metadata = data.get("student_meta") or {}
+                for name in data.get("学生回答") or {}:
+                    if student_info(data, name)["needs_manual_review"]:
+                        adjusted.pop(name, None)
+        FileManager.save_grades(adjusted, base_dir=str(template_path.parent), student_meta=metadata)
 
     def _plagiarism_exempt_students(self) -> set[str]:
         raw_value = config_provider.get("plagiarism_exempt_students", []) or []
@@ -644,7 +658,7 @@ class TaskManager:
             if not session:
                 raise RuntimeError("学习通会话不存在或已失效")
 
-            cookies = json.loads(session.cookies_json)
+            cookies = crud.session_cookies(session)
             browser = self._create_browser()
             browser.set_cookies(cookies)
             await browser.start()
@@ -656,6 +670,7 @@ class TaskManager:
             request_timeout = float(config_provider.get("request_timeout", 10) or 10)
 
             for attempt in range(1, max_attempts + 1):
+                generation = browser.generation
                 started_at = datetime.utcnow()
                 self._set_progress(task_id, "running", max_attempts, attempt - 1, f"上传尝试 {attempt}/{max_attempts}")
                 try:
@@ -711,8 +726,9 @@ class TaskManager:
                         upload_error=error_message,
                     )
                     logging.warning("模板上传失败 (attempt %s/%s): %s", attempt, max_attempts, error_message)
-                    if attempt >= max_attempts:
+                    if attempt >= max_attempts or isinstance(exc, UploadUnconfirmed):
                         raise
+                    await self._recover_driver(browser, generation, cookies, exc)
         finally:
             if browser:
                 await browser.stop()
@@ -722,6 +738,16 @@ class TaskManager:
                 except FileNotFoundError:
                     pass
             db.close()
+
+    @staticmethod
+    async def _recover_driver(browser, generation, cookies, exc):
+        message = f"{type(exc).__name__} {exc}".lower()
+        if not browser.is_alive() or any(part in message for part in (
+            "connection closed", "targetclosederror", "browser has been closed",
+            "target closed", "browser disconnected",
+        )):
+            browser.set_cookies(cookies)
+            await browser.restart(generation)
 
     async def _run_upload_batch_task(
         self,
@@ -741,11 +767,12 @@ class TaskManager:
             if not session:
                 raise RuntimeError("学习通会话不存在或已失效")
 
-            cookies = json.loads(session.cookies_json)
+            cookies = crud.session_cookies(session)
             browser = self._create_browser()
             browser.set_cookies(cookies)
             await browser.start()
 
+            assignment_ids = list(dict.fromkeys(assignment_ids))
             total = len(assignment_ids)
             if total == 0:
                 return
@@ -790,6 +817,7 @@ class TaskManager:
                             self._apply_plagiarism_penalty(assignment_id, template_path, penalty, db_local)
                         max_attempts = 2
                         for attempt in range(1, max_attempts + 1):
+                            generation = browser.generation
                             started_at = datetime.utcnow()
                             try:
                                 async with browser.new_context() as context:
@@ -849,8 +877,9 @@ class TaskManager:
                                     assignment_id,
                                     error_message,
                                 )
-                                if attempt >= max_attempts:
+                                if attempt >= max_attempts or isinstance(exc, UploadUnconfirmed):
                                     raise
+                                await self._recover_driver(browser, generation, cookies, exc)
                     except Exception as exc:
                         failed += 1
                         logging.warning("批量上传失败: %s -> %s", assignment_id, exc)
@@ -1110,7 +1139,7 @@ class TaskManager:
             if not session:
                 raise RuntimeError("学习通会话不存在或已失效")
 
-            cookies = json.loads(session.cookies_json)
+            cookies = crud.session_cookies(session)
             browser = self._create_browser()
             browser.set_cookies(cookies)
             await browser.start()
@@ -1161,13 +1190,7 @@ class TaskManager:
                             existing_students=existing_students or None,
                         )
                         if existing_payload:
-                            merged = dict(existing_payload)
-                            merged_answers = merged.get("学生回答") if isinstance(merged.get("学生回答"), dict) else {}
-                            new_answers = result.get("学生回答") if isinstance(result.get("学生回答"), dict) else {}
-                            merged["学生回答"] = {**merged_answers, **new_answers}
-                            if not merged.get("题目") and result.get("题目"):
-                                merged["题目"] = result.get("题目")
-                            result = merged
+                            result = merge_results(existing_payload, result)
                         template_meta = result.get("import_template") or {}
                         template_path = template_meta.get("path")
                         template_id = None

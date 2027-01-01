@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import re
+from collections import Counter
+from core.homework import align_question, attachment_info
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from playwright.async_api import BrowserContext
 
 from .client import CrawlerClient
+
+
+class UploadUnconfirmed(RuntimeError):
+    """Avoid resubmitting an import when the server may already have accepted it."""
 
 
 class HomeworkProcessor:
@@ -22,6 +30,7 @@ class HomeworkProcessor:
         request_timeout: float = 10.0,
     ) -> None:
         self.context = context
+        self.student_meta = {}
         self.max_concurrent = max_concurrent
         self.request_timeout = max(request_timeout, 1.0)
         self.student_timeout = max(self.request_timeout * 3, 20.0)
@@ -36,9 +45,22 @@ class HomeworkProcessor:
         if not students:
             return {}
 
+        counts = Counter(row["name"] for row in students)
+        self.student_meta = {}
+        for row in students:
+            name = row["name"]
+            suffix = row.get("student_id") or hashlib.sha256(row["review_url"].encode()).hexdigest()[:10]
+            key = name if counts[name] == 1 else f"{name} ({suffix})"
+            index = 1
+            while key in self.student_meta:
+                index += 1
+                key = f"{name} ({suffix}-{index})"
+            self.student_meta[key] = {k: row.get(k) for k in ("name", "student_id", "review_status")}
+            row["key"] = key
+
         if skip_students:
             original_count = len(students)
-            students = [item for item in students if item.get("name") not in skip_students]
+            students = [item for item in students if item["key"] not in skip_students]
             skipped = original_count - len(students)
             if skipped:
                 logging.info("Skip %s existing students in DB", skipped)
@@ -68,7 +90,7 @@ class HomeworkProcessor:
 
         student_data: Dict[str, List[Dict[str, Any]]] = {}
         for idx, result in enumerate(results):
-            student_name = students[idx]["name"]
+            student_name = students[idx]["key"]
             if isinstance(result, Exception):
                 logging.error("Failed to fetch student data for index %s: %s", idx + 1, result)
             elif result:
@@ -344,13 +366,19 @@ class HomeworkProcessor:
             if not file_input:
                 return {"status": "failed", "message": "未找到上传入口"}
 
+            # Register before set_input_files; some templates submit on change.
+            posted = asyncio.get_running_loop().create_future()
+
+            def capture(response):
+                if not posted.done() and "importScore" in response.url and response.request.method == "POST":
+                    posted.set_result(response)
+
+            page.on("response", capture)
+
             async def wait_upload_response():
                 try:
-                    return await page.wait_for_response(
-                        lambda resp: "importScore" in resp.url and resp.request.method == "POST",
-                        timeout=15000,
-                    )
-                except Exception:
+                    return await asyncio.wait_for(posted, timeout=15)
+                except asyncio.TimeoutError:
                     return None
 
             async def parse_upload_response(resp):
@@ -360,8 +388,8 @@ class HomeworkProcessor:
                     return {"status": "failed", "message": f"上传失败: HTTP {resp.status}"}
                 try:
                     payload = await resp.json()
-                except Exception:
-                    return {"status": "uploaded", "message": None}
+                except ValueError:
+                    return None
                 if isinstance(payload, dict):
                     failed = payload.get("status") in (0, "0", False) or payload.get("success") is False
                     if failed:
@@ -428,10 +456,12 @@ class HomeworkProcessor:
                         message = label
                         return {"status": "failed", "message": message}
 
-            status = "uploaded"
-            return {"status": status, "message": None}
+            raise UploadUnconfirmed("未能确认导入结果，请核对平台记录")
         finally:
-            await page.close()
+            try:
+                await page.close()
+            except Exception:
+                logging.warning("Upload page already closed")
 
     async def _get_student_list(self, grading_url: str) -> List[Dict[str, str]]:
         students: List[Dict[str, str]] = []
@@ -477,105 +507,114 @@ class HomeworkProcessor:
             if not name_div:
                 continue
             name = name_div.text.strip()
-            review_a = ul.find("a", class_="cz_py")
+            review_a = ul.select_one("a.cz_py[data]") or next(
+                (a for a in ul.select("a[data]") if a.get_text(strip=True) in {"批阅", "查看"}), None
+            )
             if not review_a or "data" not in review_a.attrs:
                 continue
-            review_url = "https://mooc2-ans.chaoxing.com" + review_a["data"].replace("&amp;", "&")
-            students.append({"name": name, "review_url": review_url})
+            cells = [cell.get_text(strip=True) for cell in ul.select("li") if not cell.select_one(".py_name")]
+            student_id = ul.get("data-student-id") or ul.get("data-studentid") or next(
+                (cell for cell in cells if re.fullmatch(r"\d{4,}", cell)), None
+            )
+            review_url = urljoin("https://mooc2-ans.chaoxing.com/", review_a["data"])
+            students.append({"name": name, "student_id": student_id,
+                             "review_status": review_a.get_text(strip=True), "review_url": review_url})
         return students
 
     async def _get_student_answers(self, student: Dict[str, str]) -> Optional[List[Dict[str, Any]]]:
-        review_url = student["review_url"]
         page = await self.context.new_page()
-        client = CrawlerClient(page)
         try:
-            await client.setup_response_capture(["review-work"])
-            await client.goto(review_url)
-            await page.wait_for_timeout(2000)
-
-            content_url = client.get_captured_url("review-work")
-            if not content_url:
-                logging.warning("Failed to capture review content URL")
-                return None
-
-            html = await client.fetch_html(
-                content_url,
-                timeout_ms=int(self.request_timeout * 1000),
-            )
-            return self._parse_student_answers(html)
+            async with page.expect_response(
+                lambda response: "review-work" in response.url and response.ok,
+                timeout=int(self.request_timeout * 1000),
+            ) as captured:
+                await page.goto(student["review_url"], wait_until="domcontentloaded")
+            response = await captured.value
+            return self._parse_student_answers(await response.text())
         finally:
             await page.close()
 
+    @staticmethod
+    def _objective_score(block):
+        node = block.select_one(
+            "[data-score], input[name='score' i], input[id^='score_'], .mark_score, .mark_num, "
+            ".score, .marking_score, .scoreNum, .markingScore, .stuScore"
+        )
+        if node:
+            value = node.get("data-score") or node.get("value") or node.get_text(strip=True)
+            match = re.search(r"-?\d+(?:\.\d+)?", value)
+        else:
+            match = re.search(r"(?:得分|实得)\s*[:：]?\s*(\d+(?:\.\d+)?)", block.get_text(" ", strip=True))
+        return float(match.group(match.lastindex or 0)) if match else None
+
     def _parse_student_answers(self, html: str) -> List[Dict[str, Any]]:
-        answers: List[Dict[str, Any]] = []
-        soup = BeautifulSoup(html, "html.parser")
-        for block in soup.find_all("div", class_="mark_item1"):
-            desc_div = block.find("div", class_="hiddenTitle")
-            description = self._extract_content(desc_div)
-
-            answer_dl = block.find(
-                "dl",
-                class_="mark_fill",
-                id=lambda x: x and x.startswith("stuanswer_"),
-            )
-            student_answer = self._extract_content(answer_dl)
-
-            correct_dl = block.find(
-                "dl",
-                class_="mark_fill",
-                id=lambda x: x and x.startswith("correctanswer_"),
-            )
-            correct_answer = (
-                correct_dl.text.strip().replace("参考答案：", "", 1) if correct_dl else "此题无参考答案"
-            )
-            answers.append(
-                {
-                    "description": description,
-                    "student_answer": student_answer,
-                    "correct_answer": correct_answer,
-                }
-            )
+        answers = []
+        for block in BeautifulSoup(html, "html.parser").select("div.mark_item1"):
+            description = self._extract_content(block.select_one(".hiddenTitle, .mark_name"))
+            title = block.get_text(" ", strip=True)
+            match = re.search(r"[(（]\s*([^()（）,，]{1,16})\s*[,，]\s*(\d+(?:\.\d+)?)\s*分\s*[)）]", title)
+            kind = match[1].strip() if match else None
+            maximum = float(match[2]) if match else None
+            dl = block.select_one('dl[id^="stuanswer_"]')
+            correct = block.select_one('dl[id^="correctanswer_"], .mark_right, .rightAnswer')
+            choice = block.select_one(".mark_key .mark_answer, .mark_answer") or block.select_one(".mark_key")
+            objective = kind in {"单选题", "多选题", "判断题", "单项选择题", "多项选择题"} or (not dl and bool(choice))
+            student_answer = self._extract_content((choice or dl) if objective else dl)
+            qid = (block.get("data-question-id") or block.get("data-questionid") or block.get("questionid")
+                   or block.get("data-qid") or (dl["id"].removeprefix("stuanswer_") if dl else None) or block.get("id"))
+            if not qid:
+                field = block.select_one("input[name='questionId' i], [data-question-id]")
+                if field:
+                    qid = field.get("value") or field.get("data-question-id")
+            if objective:
+                student_answer["objective_score"] = self._objective_score(block)
+            answers.append({
+                "question_id": qid, "question_type": kind, "max_score": maximum,
+                "is_objective": objective, "objective_score": student_answer.get("objective_score"),
+                "description": description, "student_answer": student_answer,
+                "correct_answer": correct.get_text(strip=True).removeprefix("参考答案：") if correct else "此题无参考答案",
+            })
         return answers
 
-    def _extract_content(self, element: Any) -> Dict[str, List[str]]:
+    def _extract_content(self, element: Any) -> Dict[str, Any]:
+        content = {"text": [], "images": [], "attachments": [], "has_attachment": False,
+                   "needs_manual_review": False}
         if not element:
-            return {"text": [], "images": []}
-
-        text_contents: List[str] = []
-        for p in element.find_all("p"):
-            html_content = str(p).replace("<br>", "\n").replace("<br/>", "\n")
-            text = BeautifulSoup(html_content, "html.parser").get_text().strip()
-            if text:
-                text_contents.append(text)
-
-        combined_text = ["\n".join(text_contents)] if text_contents else []
-        images = [img["src"] for img in element.find_all("img") if "src" in img.attrs]
-        return {"text": combined_text, "images": images}
+            return content
+        # Remove file links before extracting text so filenames don't count as answers.
+        root = BeautifulSoup(str(element), "html.parser")
+        for node in root.select("iframe.attach-iframe, a"):
+            url = node.get("src") or node.get("href") or node.get("data-src") or ""
+            if node.name == "a" and not (
+                node.has_attr("download") or node.has_attr("data-objectid")
+                or re.search(r"attach|download|附件|\.(?:docx?|xlsx?|pdf|pptx?|zip|rar|7z|txt|py)(?:[?#]|$)",
+                             f"{' '.join(node.get('class', []))} {node.get_text(strip=True)} {url}".strip(), re.I)
+            ):
+                continue
+            name = (node.get("data-name") or node.get("title") or node.get("name") or node.get_text(strip=True)
+                    or parse_qs(urlparse(url).query).get("name", ["附件"])[0])
+            content["attachments"].append({"name": name, "url": url, "type": node.name})
+            node.decompose()
+        text = root.get_text("\n", strip=True)
+        text = re.sub(r"^(?:我的答案|学生答案|答案|附件)\s*[:：]\s*", "", text).strip()
+        content["text"] = [text] if text else []
+        content["images"] = [img["src"] for img in root.select("img[src]") if img["src"]]
+        content["has_attachment"] = bool(content["attachments"])
+        content["needs_manual_review"] = content["has_attachment"] and not text and not content["images"]
+        return content
 
     def format_results(self, student_data: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
-        """Format student answers into the grader-compatible schema."""
-        result: Dict[str, Any] = {"题目": {}, "学生回答": {}}
-        if not student_data:
-            return result
-
-        student_names = list(student_data.keys())
-        if not student_names:
-            return result
-
-        for student_name in student_names:
-            result["学生回答"][student_name] = {}
-
-        first_student = student_names[0]
-        questions = student_data[first_student]
-
-        for index, question in enumerate(questions, 1):
-            key = f"题目{index}"
-            result["题目"][key] = {
-                "题干": question["description"],
-                "正确答案": question["correct_answer"],
-            }
-            for student_name in student_names:
-                answers = student_data.get(student_name, [])
-                if index - 1 < len(answers):
-                    result["学生回答"][student_name][key] = answers[index - 1]["student_answer"]
-        return result
+        questions, answers, meta = {}, {}, {}
+        for name, rows in student_data.items():
+            entries = {}
+            for row in rows:
+                question = {"题干": row["description"], "正确答案": row["correct_answer"]}
+                for field in ("question_id", "question_type", "max_score", "is_objective"):
+                    question[field] = row.get(field)
+                key = align_question(questions, question, entries)
+                entries[key] = row["student_answer"]
+            answers[name] = entries
+            info = attachment_info(entries)
+            meta[name] = {**self.student_meta.get(name, {}), "has_attachment": info["has_attachment"],
+                          "needs_manual_review": info["needs_manual_review"]}
+        return {"题目": questions, "学生回答": answers, "student_meta": meta}

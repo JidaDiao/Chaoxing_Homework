@@ -1,29 +1,55 @@
-from typing import Generator
-from fastapi import Depends
-from fastapi.security import OAuth2PasswordBearer
-from sqlalchemy.orm import Session
-from . import crud, schemas
-from .database import SessionLocal
 import os
+import time
+from typing import Generator
 
-# Secret key for JWT
-SECRET_KEY = os.getenv("SECRET_KEY", "09d25e094faa6ca2556c818166b7a9563b93f7099f6f0f4caa6cf63b88e8d3e7")
-ALGORITHM = "HS256"
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
+from sqlalchemy.orm import Session
+
+from . import crud
+from .database import SessionLocal
+from .security_utils import ALGORITHM, SECRET_KEY
+
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
-
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token", auto_error=False)
 
-def get_db() -> Generator:
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
 
-async def get_current_user(db: Session = Depends(get_db)):
-    admin_user = os.getenv("ADMIN_USER", "admin")
-    admin_pass = os.getenv("ADMIN_PASSWORD", "admin")
-    user = crud.get_user(db, username=admin_user)
-    if user is None:
-        user = crud.create_user(db, schemas.UserCreate(username=admin_user, password=admin_pass))
+def get_db() -> Generator:
+    with SessionLocal() as db:
+        yield db
+
+
+def local_bypass(request: Request) -> bool:
+    return (
+        os.getenv("DISABLE_AUTH", "false").lower() == "true"
+        and request.client is not None
+        and request.client.host in {"127.0.0.1", "::1", "localhost"}
+        and not any(h in request.headers for h in ("forwarded", "x-forwarded-for", "x-real-ip"))
+    )
+
+
+def get_current_user(
+    request: Request, token: str | None = Depends(oauth2_scheme), db: Session = Depends(get_db)
+):
+    unauthorized = HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
+    if local_bypass(request):
+        username = os.getenv("ADMIN_USER", "admin")
+    else:
+        if "authorization" not in request.headers:
+            token = request.cookies.get("access_token")
+        if not token:
+            raise unauthorized
+        try:
+            claims = jwt.decode(
+                token, SECRET_KEY, algorithms=[ALGORITHM], options={"require_exp": True, "require_sub": True}
+            )
+            if not isinstance(claims["exp"], (int, float)) or claims["exp"] <= time.time():
+                raise unauthorized
+            username = claims["sub"]
+        except (JWTError, ValueError, TypeError, OverflowError):
+            raise unauthorized from None
+    user = crud.get_user(db, username)
+    if not user:
+        raise unauthorized
     return user

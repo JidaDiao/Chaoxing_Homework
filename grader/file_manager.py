@@ -1,10 +1,14 @@
+import math
+import re
+import tempfile
+from collections import Counter, defaultdict
 import os
 import json
 import glob
 import logging
 import xlrd
 from xlutils.copy import copy
-from typing import Dict, List, Any
+from typing import Dict, Any
 from .interface import IFileManager
 
 
@@ -19,56 +23,86 @@ class FileManager(IFileManager):
     """
     
     @staticmethod
-    def save_grades(scores_to_save: Dict[str, float], base_dir: str = "") -> Dict[str, float]:
-        """将成绩保存到Excel文件
-        
-        将归一化后的成绩保存到当前工作路径下唯一的Excel文件中（学习通导入模版）。
-        
-        Args:
-            scores_to_save: 需要保存的成绩字典
-            
-        Returns:
-            保存的成绩字典
-            
-        Raises:
-            ValueError: 当Excel文件中未找到必要的列时抛出
-        """
-        search_dir = base_dir or os.getcwd()
-        xls_files = glob.glob(os.path.join(search_dir, "*.xls"))
-        if not xls_files:
-            logging.error("未找到 Excel 模板文件")
-            raise ValueError("未找到 Excel 模板文件")
-        xls_file = xls_files[0]
-        workbook = xlrd.open_workbook(xls_file, formatting_info=True)
+    def save_grades(scores_to_save: Dict[str, Any], base_dir: str = "", *,
+                    student_meta=None, write_grading_comments=True) -> Dict[str, float]:
+        """Write an unambiguous ID match, or a unique name if either side lacks an ID."""
+        directory = base_dir or os.getcwd()
+        files = glob.glob(os.path.join(directory, "*.xls"))
+        if len(files) != 1:
+            raise ValueError("需要唯一的 Excel 模板文件")
+        workbook = xlrd.open_workbook(files[0], formatting_info=True)
         sheet = workbook.sheet_by_index(0)
+        headers = [str(cell).strip().replace("／", "/").replace(" ", "") for cell in sheet.row_values(1)]
 
-        student_name_col_idx = None
-        score_col_idx = None
+        def column(label):
+            return next((i for i, header in enumerate(headers) if label in header), None)
 
-        for col in range(sheet.ncols):
-            header = sheet.cell_value(1, col)
-            if "学生姓名" in header:
-                student_name_col_idx = col
-            elif "分数" in header:
-                score_col_idx = col
+        name_col, id_col, grade_col, comment_col = map(column, ("学生姓名", "学号/工号", "分数", "作业批语"))
+        if name_col is None or grade_col is None:
+            raise ValueError("未找到学生姓名或分数列")
 
-        if student_name_col_idx is None or score_col_idx is None:
-            logging.error("未找到'学生姓名'或'分数'列，请检查表头是否包含这些字段！")
-            raise ValueError("未找到'学生姓名'或'分数'列，请检查表头是否包含这些字段！")
+        def identifier(value):
+            if isinstance(value, float) and value.is_integer():
+                return str(int(value))
+            return str(value or "").strip()
 
-        new_workbook = copy(workbook)
-        new_sheet = new_workbook.get_sheet(0)
+        rows = [(row, str(sheet.cell_value(row, name_col)).strip(),
+                 identifier(sheet.cell_value(row, id_col)) if id_col is not None else "")
+                for row in range(2, sheet.nrows)]
+        name_counts = Counter(name for _, name, _ in rows)
+        id_counts = Counter(sid for _, _, sid in rows)
+        student_meta = student_meta or {}
+        by_id, by_name = defaultdict(list), defaultdict(list)
+        for key, value in scores_to_save.items():
+            item = value if isinstance(value, dict) else {"score": value}
+            meta = student_meta.get(key) or {}
+            sid = identifier(meta.get("student_id") or item.get("student_id"))
+            name = (meta.get("name") or key).strip()
+            by_name[name].append((key, sid))
+            if sid:
+                by_id[sid].append(key)
 
-        for row in range(2, sheet.nrows):
-            student_name = sheet.cell_value(row, student_name_col_idx)
-            if student_name in scores_to_save:
-                new_sheet.write(row, score_col_idx,
-                               scores_to_save[student_name])
+        updated = copy(workbook)
+        target = updated.get_sheet(0)
+        written = {}
+        for row, name, sid in rows:
+            if sid and sid in by_id:
+                if id_counts[sid] != 1 or len(by_id[sid]) != 1:
+                    continue
+                key = by_id[sid][0]
+            elif name_counts[name] == 1 and len(by_name[name]) == 1:
+                key, expected_id = by_name[name][0]
+                if sid and expected_id:
+                    continue
+            else:
+                continue
+            value = scores_to_save[key]
+            item = value if isinstance(value, dict) else {"score": value}
+            grade = item.get("score")
+            if item.get("needs_manual_review") or student_meta.get(key, {}).get("needs_manual_review"):
+                continue
+            if isinstance(grade, bool) or not isinstance(grade, (int, float)) or not math.isfinite(grade):
+                continue
+            if key in written:
+                raise ValueError("同一学生匹配到多行，已停止写入")
+            target.write(row, grade_col, grade)
+            written[key] = grade
+            if write_grading_comments and comment_col is not None and item.get("scoring_criteria"):
+                comment = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(item["scoring_criteria"])).strip()
+                if comment.startswith(("=", "+", "-", "@")):
+                    comment = "'" + comment
+                target.write(row, comment_col, comment[:500])
 
-        new_workbook.save(xls_file)
-        logging.info("分数更新完成！")
-        return scores_to_save
-    
+        if not written:
+            return written
+
+        # A crash while writing should leave the original template intact.
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            output = os.path.join(staging, "grades.xls")
+            updated.save(output)
+            os.replace(output, files[0])
+        return written
+
     @staticmethod
     def import_json_file(file_path: str) -> Dict[str, Any]:
         """导入JSON文件
@@ -142,14 +176,18 @@ class FileManager(IFileManager):
             else:
                 score = value
                 criteria = ""
+            if isinstance(value, dict) and value.get("needs_manual_review"):
+                normalized_scores[name] = {**value, "score": None}
+                continue
             if isinstance(score, bool):
                 score = 0
             else:
                 try:
-                    score = int(score)
+                    score = float(score)
                 except (TypeError, ValueError):
                     score = 0
             normalized_scores[name] = {
+                **(value if isinstance(value, dict) else {}),
                 "score": score,
                 "scoring_criteria": str(criteria or ""),
             }

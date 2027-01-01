@@ -53,6 +53,9 @@ class PlagiarismDetector:
     _image_hash_cache: "OrderedDict[str, Optional[int]]" = OrderedDict()
     _image_hash_cache_lock = Lock()
 
+    def __init__(self, requirement_rule=None):
+        self.requirement_rule = requirement_rule
+
     def build_review(
         self,
         assignment_id: str,
@@ -129,11 +132,12 @@ class PlagiarismDetector:
                 answer = {}
             question_text = "\n".join(str(part or "") for part in answer.get("text") or [])
             images = [str(url) for url in answer.get("images") or [] if url]
-            if not question_text.strip():
+            if not question_text.strip() and not images and not answer.get("has_attachment"):
                 empty_answer_count += 1
             text_parts.append(question_text)
             image_urls.extend(images)
-            hard_flags.extend(self._hard_requirement_flags(question_id, question_text, images))
+            if not answer.get("has_attachment"):
+                hard_flags.extend(self._hard_requirement_flags(question_id, question_text, images))
 
         full_text = "\n".join(text_parts)
         return StudentSignals(
@@ -149,37 +153,9 @@ class PlagiarismDetector:
         )
 
     def _hard_requirement_flags(self, question_id: str, text: str, images: List[str]) -> List[str]:
-        normalized = unicodedata.normalize("NFKC", text or "").replace("\u00a0", " ")
-        low = normalized.lower()
-        tight = re.sub(r"\s+", "", low)
-        ones = re.findall(r"np\.ones\s*\(\s*\(?\s*(\d+)\s*,\s*(\d+)\s*\)?", low)
-        flags: List[str] = []
-
-        if not normalized.strip() and not images:
-            flags.append(f"{question_id}:空交")
-        if question_id == "题目1":
-            if "cv2.erode" not in low:
-                flags.append(f"{question_id}:缺腐蚀erode")
-            if "cv2z.png" not in low:
-                flags.append(f"{question_id}:未读cv2z")
-            if not any(a == b == "7" for a, b in ones):
-                flags.append(f"{question_id}:未见7x7结构元")
-        elif question_id == "题目2":
-            if "cv2.dilate" not in low:
-                flags.append(f"{question_id}:缺膨胀dilate")
-            if "cv2d.png" not in low:
-                flags.append(f"{question_id}:未读cv2d")
-            if not any(a == b == "11" for a, b in ones):
-                flags.append(f"{question_id}:未见11x11结构元")
-        elif question_id == "题目3":
-            if "cv2.erode" not in low:
-                flags.append(f"{question_id}:缺腐蚀erode")
-            if low.count("createtrackbar") < 2:
-                flags.append(f"{question_id}:滑动条不足")
-            if "%2" not in tight and "|1" not in tight and "奇数" not in normalized:
-                flags.append(f"{question_id}:未见奇数处理")
-            if not images:
-                flags.append(f"{question_id}:缺截图")
+        flags = [] if text.strip() or images else [f"{question_id}:空交"]
+        if self.requirement_rule:
+            flags.extend(self.requirement_rule(question_id, text, images))
         return flags
 
     def _detect_text_groups(self, signals: List[StudentSignals]) -> List[PlagiarismGroup]:
@@ -317,7 +293,7 @@ class PlagiarismDetector:
                     try:
                         image_hash = future.result()
                     except Exception:
-                        image_hash = None
+                        return None
                     if image_hash is None:
                         continue
                     for name in sorted(url_to_names[url]):
@@ -397,15 +373,14 @@ class PlagiarismDetector:
         }
 
     def _merge_groups(self, groups: List[PlagiarismGroup]) -> List[PlagiarismGroup]:
-        merged: List[PlagiarismGroup] = []
+        # Connect each group's members in a star; reuse the union-find for text matches.
+        edges = [(next(iter(g.students)), name, 1.0) for g in groups for name in g.students]
+        merged = [PlagiarismGroup(self._group_id("merged", names), set(names))
+                  for names in self._components_from_edges(edges)]
+        by_student = {name: g for g in merged for name in g.students}
         for group in groups:
-            target = next((item for item in merged if item.students & group.students), None)
-            if not target:
-                merged.append(group)
-                continue
-            target.students.update(group.students)
-            target.evidence.extend(group.evidence)
-            target.group_id = self._group_id("merged", target.students)
+            if group.students:
+                by_student[next(iter(group.students))].evidence.extend(group.evidence)
         return merged
 
     def _group_by_value(self, values: Iterable[Tuple[str, str]]) -> List[List[str]]:
@@ -470,7 +445,7 @@ class PlagiarismDetector:
 
         image_hash: Optional[int] = None
         try:
-            response = requests.get(url, timeout=8)
+            response = requests.get(url, headers={"Referer": "https://mooc1.chaoxing.com/"}, timeout=8)
             response.raise_for_status()
             image = Image.open(io.BytesIO(response.content)).convert("L").resize((9, 8))
             pixels = list(image.getdata())
@@ -482,7 +457,7 @@ class PlagiarismDetector:
                         bits |= 1
             image_hash = bits
         except Exception:
-            image_hash = None
+            return None
 
         with self._image_hash_cache_lock:
             self._image_hash_cache[url] = image_hash

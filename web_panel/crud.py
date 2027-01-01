@@ -1,3 +1,4 @@
+from .security_utils import encrypt, decrypt, is_encrypted
 from sqlalchemy.orm import Session
 from datetime import datetime
 from . import models, schemas
@@ -25,22 +26,37 @@ def create_user(db: Session, user: schemas.UserCreate):
     db.refresh(db_user)
     return db_user
 
+SECRET_KEYS = {"api_key", "password"}
+MASK = "********"
+
+
+def _stored(key, value):
+    raw = json.dumps(value)
+    return encrypt(raw) if key in SECRET_KEYS else raw
+
+
+def config_value(config):
+    raw = decrypt(config.value) if config.key in SECRET_KEYS else config.value
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def session_cookies(session):
+    return json.loads(decrypt(session.cookies_json))
+
+
 def get_config(db: Session, key: str):
-    config = db.query(models.Config).filter(models.Config.key == key).first()
-    if config:
-        try:
-             # Basic handling, assuming value is stored as JSON string
-             return config
-        except:
-             return config
-    return None
+    return db.get(models.Config, key)
+
 
 def get_configs(db: Session, skip: int = 0, limit: int = 100):
     return db.query(models.Config).offset(skip).limit(limit).all()
 
 def create_config(db: Session, config: schemas.ConfigCreate):
     # Serialize value to JSON string for storage
-    value_str = json.dumps(config.value)
+    value_str = _stored(config.key, config.value)
     db_config = models.Config(
         key=config.key,
         value=value_str,
@@ -55,8 +71,8 @@ def create_config(db: Session, config: schemas.ConfigCreate):
 
 def update_config(db: Session, key: str, value: Any):
     db_config = db.query(models.Config).filter(models.Config.key == key).first()
-    if db_config:
-        db_config.value = json.dumps(value)
+    if db_config and not (key in SECRET_KEYS and value == MASK):
+        db_config.value = _stored(key, value)
         db.commit()
         db.refresh(db_config)
     return db_config
@@ -67,7 +83,10 @@ def update_configs(db: Session, updates: List[schemas.ConfigUpdate]):
         # Check if config exists
         db_config = db.query(models.Config).filter(models.Config.key == update.key).first()
         if db_config:
-            db_config.value = json.dumps(update.value)
+            if update.key not in SECRET_KEYS or update.value != MASK:
+                db_config.value = _stored(update.key, update.value)
+            elif not is_encrypted(db_config.value):
+                db_config.value = encrypt(db_config.value)
             updated_configs.append(db_config)
     
     if updated_configs:
@@ -98,7 +117,7 @@ def upsert_chaoxing_session(
         .filter(models.ChaoxingSession.user_id == user_id)
         .first()
     )
-    cookies_json = json.dumps(cookies, ensure_ascii=False)
+    cookies_json = encrypt(json.dumps(cookies, ensure_ascii=False))
     if session:
         session.login_method = login_method
         session.cookies_json = cookies_json
@@ -135,6 +154,8 @@ def expire_chaoxing_session(db: Session, user_id: int) -> None:
         .first()
     )
     if session:
+        if not is_encrypted(session.cookies_json):
+            session.cookies_json = encrypt(session.cookies_json)
         session.status = "expired"
         db.commit()
 
@@ -290,34 +311,58 @@ def upsert_assignment(
     due_at: Optional[datetime],
     review_url: Optional[str],
     pending_count: Optional[int] = None,
+    *, commit: bool = True,
 ):
-    assignment = (
-        db.query(models.Assignment)
-        .filter(models.Assignment.id == assignment_id)
-        .first()
-    )
-    if assignment:
-        assignment.title = title
-        assignment.status = status
-        assignment.due_at = due_at
-        assignment.review_url = review_url or assignment.review_url
-        assignment.pending_count = pending_count
+    fields = dict(title=title, due_at=due_at, review_url=review_url, pending_count=pending_count)
+    if db.get_bind().dialect.name == "sqlite":
+        from sqlalchemy import func
+        from sqlalchemy.dialects.sqlite import insert
+
+        table = models.Assignment
+        stmt = insert(table).values(id=assignment_id, class_id=class_id, status=status or "unknown", **fields)
+        db.execute(stmt.on_conflict_do_update(
+            index_elements=[table.id],
+            set_={**fields, "review_url": func.coalesce(stmt.excluded.review_url, table.review_url),
+                  "status": func.coalesce(func.nullif(table.status, ""), stmt.excluded.status),
+                  "updated_at": func.now()},
+            where=table.class_id == class_id,
+        ))
+    else:
+        assignment = db.get(models.Assignment, assignment_id)
+        if assignment is None:
+            db.add(models.Assignment(id=assignment_id, class_id=class_id, status=status or "unknown", **fields))
+        elif assignment.class_id == class_id:
+            assignment.title = title
+            assignment.due_at = due_at
+            assignment.review_url = review_url or assignment.review_url
+            assignment.pending_count = pending_count
+            assignment.status = assignment.status or status or "unknown"
+    if commit:
         db.commit()
-        db.refresh(assignment)
-        return assignment
-    assignment = models.Assignment(
-        id=assignment_id,
-        class_id=class_id,
-        title=title,
-        status=status,
-        due_at=due_at,
-        review_url=review_url,
-        pending_count=pending_count,
-    )
-    db.add(assignment)
-    db.commit()
-    db.refresh(assignment)
+    else:
+        db.flush()
+    assignment = db.get(models.Assignment, assignment_id, populate_existing=True)
+    if assignment.class_id != class_id:
+        raise ValueError("作业编号已属于其他班级")
     return assignment
+
+
+def refresh_assignments(db: Session, class_id: str, assignments: list[dict]):
+    """Publish class rows and their freshness timestamp in one transaction."""
+    try:
+        stored = {}
+        for item in assignments:
+            stored[item["id"]] = upsert_assignment(
+                db, assignment_id=item["id"], class_id=class_id, title=item["title"],
+                status=item.get("status") or "unknown", due_at=item.get("due_at"),
+                review_url=item.get("review_url"), pending_count=item.get("pending_count"), commit=False,
+            )
+        upsert_assignment_cache(db, class_id)
+        return list(stored.values())
+    except Exception:
+        db.rollback()
+        raise
+
 
 def list_assignments(db: Session, class_id: str) -> List[models.Assignment]:
     return (
@@ -367,10 +412,6 @@ def list_upload_records(db: Session, assignment_id: str) -> List[models.UploadRe
         .all()
     )
 
-def delete_assignments_by_class(db: Session, class_id: str) -> None:
-    db.query(models.Assignment).filter(models.Assignment.class_id == class_id).delete()
-    db.commit()
-
 def get_assignment_cache(db: Session, class_id: str) -> Optional[models.ClassAssignmentCache]:
     return (
         db.query(models.ClassAssignmentCache)
@@ -379,6 +420,15 @@ def get_assignment_cache(db: Session, class_id: str) -> Optional[models.ClassAss
     )
 
 def upsert_assignment_cache(db: Session, class_id: str) -> models.ClassAssignmentCache:
+    if db.get_bind().dialect.name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert
+
+        table = models.ClassAssignmentCache
+        stamp = datetime.utcnow()
+        stmt = insert(table).values(class_id=class_id, fetched_at=stamp)
+        db.execute(stmt.on_conflict_do_update(index_elements=[table.class_id], set_={"fetched_at": stamp}))
+        db.commit()
+        return db.get(table, class_id)
     cache_item = (
         db.query(models.ClassAssignmentCache)
         .filter(models.ClassAssignmentCache.class_id == class_id)
@@ -506,7 +556,7 @@ def get_latest_crawl_result_by_assignment(
     return (
         db.query(models.CrawlResult)
         .filter(models.CrawlResult.assignment_id == assignment_id)
-        .order_by(models.CrawlResult.fetched_at.desc())
+        .order_by(models.CrawlResult.fetched_at.desc(), models.CrawlResult.id.desc())
         .first()
     )
 

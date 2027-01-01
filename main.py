@@ -1,8 +1,9 @@
-import argparse
+import sys
 import asyncio
 import logging
 
-from config._args import config
+from dotenv import load_dotenv
+from config import parse_config
 from crawler.crawler import ChaoxingCrawler
 from grader.homework_grader import HomeworkGrader
 
@@ -10,12 +11,12 @@ from grader.homework_grader import HomeworkGrader
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 
-async def run_crawler() -> list:
+async def run_crawler(config) -> list:
     crawler = ChaoxingCrawler(config)
     return await crawler.run()
 
 
-def run_grader() -> None:
+def run_grader(config) -> None:
     grader = HomeworkGrader(config=config)
     logging.info("Starting grading flow...")
     grader.run()
@@ -23,22 +24,17 @@ def run_grader() -> None:
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="超星作业自动批改系统")
-    parser.add_argument(
-        "--mode",
-        choices=["crawl", "grade", "all"],
-        default="all",
-        help="运行模式: crawl=仅爬取, grade=仅批改, all=全部",
-    )
-    args = parser.parse_args()
+    if not {"-h", "--help"}.intersection(sys.argv[1:]):
+        load_dotenv()
+    args = parse_config()
 
     if args.mode in ["crawl", "all"]:
         logging.info("Starting crawl flow...")
-        saved_dirs = await run_crawler()
+        saved_dirs = await run_crawler(args)
         logging.info("Crawl finished, saved %s homework folders", len(saved_dirs))
 
     if args.mode in ["grade", "all"]:
-        run_grader()
+        run_grader(args)
 
 
 if __name__ == "__main__":

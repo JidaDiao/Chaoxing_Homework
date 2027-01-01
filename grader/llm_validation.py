@@ -1,5 +1,6 @@
+import math
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, Optional, Set
+from typing import Any, Iterable, Set
 
 
 @dataclass(frozen=True)
@@ -8,7 +9,7 @@ class ValidationResult:
     error: str = ""
 
 
-def validate_prepare_payload(payload: Any, expected_ids: Iterable[str]) -> ValidationResult:
+def validate_prepare_payload(payload: Any, expected_ids: Iterable[str], maximum=100) -> ValidationResult:
     if not isinstance(payload, dict):
         return ValidationResult(False, "payload must be a dict")
     if set(payload.keys()) != {"grading_standard", "student_scores"}:
@@ -16,7 +17,7 @@ def validate_prepare_payload(payload: Any, expected_ids: Iterable[str]) -> Valid
     grading_standard = payload.get("grading_standard")
     if not isinstance(grading_standard, str) or not grading_standard.strip():
         return ValidationResult(False, "grading_standard must be a non-empty string")
-    return _validate_student_scores(payload.get("student_scores"), expected_ids)
+    return _validate_student_scores(payload.get("student_scores"), expected_ids, maximum)
 
 
 def validate_standard_payload(payload: Any) -> ValidationResult:
@@ -30,15 +31,15 @@ def validate_standard_payload(payload: Any) -> ValidationResult:
     return ValidationResult(True, "")
 
 
-def validate_grade_payload(payload: Any, expected_ids: Iterable[str]) -> ValidationResult:
+def validate_grade_payload(payload: Any, expected_ids: Iterable[str], maximum=100) -> ValidationResult:
     if not isinstance(payload, dict):
         return ValidationResult(False, "payload must be a dict")
     if set(payload.keys()) != {"student_scores"}:
         return ValidationResult(False, "payload must contain only student_scores")
-    return _validate_student_scores(payload.get("student_scores"), expected_ids)
+    return _validate_student_scores(payload.get("student_scores"), expected_ids, maximum)
 
 
-def _validate_student_scores(student_scores: Any, expected_ids: Iterable[str]) -> ValidationResult:
+def _validate_student_scores(student_scores: Any, expected_ids: Iterable[str], maximum=100) -> ValidationResult:
     if not isinstance(student_scores, dict):
         return ValidationResult(False, "student_scores must be a dict")
 
@@ -61,7 +62,7 @@ def _validate_student_scores(student_scores: Any, expected_ids: Iterable[str]) -
         score = detail.get("score")
         if isinstance(score, bool) or not isinstance(score, (int, float)):
             return ValidationResult(False, f"student_scores[{student_id}].score must be a number")
-        if score < 0 or score > 100:
+        if not math.isfinite(score) or score < 0 or score > maximum:
             return ValidationResult(False, f"student_scores[{student_id}].score out of range")
 
         criteria = detail.get("scoring_criteria")

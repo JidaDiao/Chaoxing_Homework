@@ -1,6 +1,5 @@
-import json
 import logging
-import re
+from .structured import extract_json, request_with_schema
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Union
 
@@ -40,6 +39,7 @@ class LLMClient:
         instructions: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: int = 4096,
+        json_schema: Optional[dict] = None,
     ) -> ResponseResult:
         """Create a response using the Responses API."""
         request_params: Dict[str, Any] = {
@@ -55,7 +55,7 @@ class LLMClient:
             request_params["instructions"] = instructions
 
         try:
-            response = self.client.responses.create(**request_params)
+            response = request_with_schema(self.client.responses.create, request_params, json_schema, responses=True)
         except Exception as exc:
             logging.error("Responses API call failed: %s", exc)
             raise LLMError(str(exc)) from exc
@@ -74,13 +74,16 @@ class LLMClient:
         system_instructions: str,
         context_content: Sequence[Dict[str, Any]],
         model: Optional[str] = None,
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
     ) -> str:
         """Create a reusable context and return its response id."""
         result = self.create_response(
             input_content=context_content,
             model=model or self.default_model,
             instructions=system_instructions,
-            temperature=0.3,
+            temperature=temperature,
+            max_tokens=max_tokens,
         )
         logging.info("Context created with response_id=%s", result.response_id)
         return result.response_id
@@ -95,6 +98,7 @@ class LLMClient:
         instructions: Optional[str],
         temperature: float,
         max_tokens: int,
+        json_schema: Optional[dict] = None,
     ) -> ResponseResult:
         """按上下文模式创建响应。"""
         previous_response_id = None
@@ -107,6 +111,7 @@ class LLMClient:
             input_content=input_content,
             model=model,
             previous_response_id=previous_response_id,
+            json_schema=json_schema,
             instructions=instructions,
             temperature=temperature,
             max_tokens=max_tokens,
@@ -197,32 +202,4 @@ class LLMClient:
                     parts.append(text)
         return "".join(parts)
 
-    def _extract_json(self, text: str) -> Optional[Dict[str, Any]]:
-        if not text:
-            return None
-
-        markdown_json_pattern = r"```(?:json)?\s*\n([\s\S]*?)\n```"
-        for match in re.findall(markdown_json_pattern, text):
-            try:
-                return json.loads(match.strip())
-            except json.JSONDecodeError:
-                continue
-
-        start = text.find("{")
-        if start == -1:
-            return None
-
-        depth = 0
-        for idx, char in enumerate(text[start:], start=start):
-            if char == "{":
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if depth == 0:
-                    candidate = text[start : idx + 1]
-                    try:
-                        return json.loads(candidate)
-                    except json.JSONDecodeError:
-                        break
-
-        return None
+    _extract_json = staticmethod(extract_json)

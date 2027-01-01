@@ -1,6 +1,5 @@
 from abc import ABC, abstractmethod
 from typing import Dict, List, Any, Tuple, Optional
-from openai import OpenAI
 
 
 class IOpenAIClient(ABC):
@@ -93,15 +92,8 @@ class IMessageBuilder(ABC):
 
     @staticmethod
     @abstractmethod
-    def download_images(image_urls_map: Dict[str, str]) -> List[Dict[str, Any]]:
-        """下载学生提交的所有图片
-
-        Args:
-            image_urls_map: 包含图片标识和图片URL的字典
-
-        Returns:
-            包含已下载图片的消息列表
-        """
+    def download_images(image_urls: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
+        """Map each URL to its downloaded image or None."""
         pass
 
     @staticmethod
@@ -228,7 +220,8 @@ class IFileManager(ABC):
     
     @staticmethod
     @abstractmethod
-    def save_grades(scores_to_save: Dict[str, float], base_dir: str = "") -> Dict[str, float]:
+    def save_grades(scores_to_save: Dict[str, Any], base_dir: str = "", *,
+                    student_meta=None, write_grading_comments=True) -> Dict[str, float]:
         """将成绩保存到Excel文件
         
         Args:

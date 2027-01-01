@@ -1,3 +1,6 @@
+import time
+from .structured import grading_schema
+from .normalization import normalize_score
 import logging
 from dataclasses import dataclass
 from threading import Lock
@@ -26,10 +29,15 @@ class GradingContext:
 class StudentScore:
     """Student scoring result."""
     name: str
-    score: float
+    score: Optional[float]
     criteria: str = ""
     success: bool = True
     error: str = ""
+
+    def as_detail(self):
+        if not self.success:
+            return {"score": None, "scoring_criteria": self.error, "needs_manual_review": True}
+        return {"score": self.score, "scoring_criteria": self.criteria}
 
 
 class ScoreProcessorV2:
@@ -55,11 +63,23 @@ class ScoreProcessorV2:
         concurrency: int = 1,
         prepare_system_prompt: Optional[str] = None,
         on_score_update: Optional[Callable[[Dict[str, Dict[str, Any]], List[str]], None]] = None,
+        temperature_prepare: float = 0.3,
+        temperature_gen: float = 0.5,
+        max_tokens_prepare: int = 4096,
+        max_tokens_gen: int = 4096,
+        retry_backoff_sec: float = 1.0,
+        maximum: float = 100,
     ) -> None:
         self.llm_client = llm_client
         self.prepare_model = prepare_model
         self.gen_model = gen_model
-        self.batch_size = max(3, min(5, batch_size))
+        self.batch_size = max(1, min(20, int(batch_size)))
+        self.temperature_prepare = temperature_prepare
+        self.temperature_gen = temperature_gen
+        self.max_tokens_prepare = max_tokens_prepare
+        self.max_tokens_gen = max_tokens_gen
+        self.retry_backoff_sec = retry_backoff_sec
+        self.maximum = maximum
         self.context_mode = context_mode
         self.concurrency = max(1, concurrency)
         self.prepare_system_prompt = prepare_system_prompt or ""
@@ -128,6 +148,7 @@ class ScoreProcessorV2:
             system_instructions=instructions,
             context_content=context_content,
             model=self.prepare_model,
+            temperature=self.temperature_prepare, max_tokens=self.max_tokens_prepare,
         )
 
         self._context = GradingContext(
@@ -166,7 +187,7 @@ class ScoreProcessorV2:
             model=self.prepare_model,
             previous_response_id=self._context.context_response_id,
             instructions=instructions,
-            temperature=0.3,
+            temperature=self.temperature_prepare, max_tokens=self.max_tokens_prepare,
         )
 
         self._context.grading_response_id = result.response_id
@@ -225,10 +246,10 @@ class ScoreProcessorV2:
             "}"
         )
 
+        instructions += f"\n本次满分 {self.maximum:g} 分，请按题干标注的上限逐题评分，只返回本次题目得分之和。"
         best_result: Optional[ResponseResult] = None
-        best_count = 0
 
-        for attempt in range(self.MAX_RETRIES):
+        for attempt in self._attempts():
             try:
                 result = self.llm_client.create_response(
                     input_content=input_content,
@@ -237,14 +258,16 @@ class ScoreProcessorV2:
                         None if self.context_mode == "stateless" else self._context.context_response_id
                     ),
                     instructions=instructions,
-                    temperature=0.5,
+                    temperature=self.temperature_prepare,
+                    max_tokens=self.max_tokens_prepare,
+                    json_schema=grading_schema(expected_ids, standard=True, maximum=self.maximum),
                 )
             except Exception as exc:
                 logging.error("Generate grading standard failed (attempt %s): %s", attempt + 1, exc)
                 continue
 
             parsed = result.parsed_json or {}
-            validation = validate_prepare_payload(parsed, expected_ids)
+            validation = validate_prepare_payload(parsed, expected_ids, self.maximum)
             if not validation.ok:
                 logging.warning("Prepare payload validation failed: %s", validation.error)
                 continue
@@ -298,8 +321,9 @@ class ScoreProcessorV2:
                 f"{self.STANDARD_OUTPUT_CONSTRAINTS}"
             )
 
+        instructions += f"\n本次满分 {self.maximum:g} 分，请按题干标注的上限逐题评分，只返回本次题目得分之和。"
         best_result: Optional[ResponseResult] = None
-        for attempt in range(self.MAX_RETRIES):
+        for attempt in self._attempts():
             try:
                 result = self.llm_client.create_response(
                     input_content=self._build_contextual_students_content({}, include_standard=False)
@@ -309,7 +333,9 @@ class ScoreProcessorV2:
                         None if self.context_mode == "stateless" else self._context.context_response_id
                     ),
                     instructions=instructions,
-                    temperature=0.5,
+                    temperature=self.temperature_prepare,
+                    max_tokens=self.max_tokens_prepare,
+                    json_schema=grading_schema(standard=True),
                 )
             except Exception as exc:
                 logging.error("Generate grading standard failed (attempt %s): %s", attempt + 1, exc)
@@ -383,7 +409,7 @@ class ScoreProcessorV2:
         """Return all scores in legacy schema."""
         with self._lock:
             return {
-                name: {"score": score.score, "scoring_criteria": score.criteria}
+                name: score.as_detail()
                 for name, score in self._scores.items()
             }
 
@@ -404,21 +430,13 @@ class ScoreProcessorV2:
         for name in student_names:
             self._uncorrected.pop(name, None)
 
-    def normalize_score(
-        self,
-        student_scores: Dict[str, float],
-        normalized_min: float = 60,
-        normalized_max: float = 85,
-        original_min: float = 20,
-        original_max: float = 90,
-    ) -> Dict[str, float]:
-        """Normalize scores using the legacy scaling rules."""
-        def scale_score(score: float) -> float:
-            if score < original_min or score > original_max:
-                return score
-            return score / 100 * (normalized_max - normalized_min) + normalized_min
+    normalize_score = staticmethod(normalize_score)
 
-        return {name: scale_score(score) for name, score in student_scores.items()}
+    def _attempts(self):
+        for attempt in range(max(1, self.MAX_RETRIES)):
+            if attempt and self.retry_backoff_sec > 0:
+                time.sleep(min(30, self.retry_backoff_sec * 2 ** (attempt - 1)))
+            yield attempt
 
     def _build_homework_content(self, homework_data: Dict[str, Any]) -> List[Dict[str, Any]]:
         content: List[Dict[str, Any]] = []
@@ -511,108 +529,64 @@ class ScoreProcessorV2:
         students: Dict[str, List[Dict[str, Any]]],
         previous_response_id: Optional[str],
     ) -> tuple[List[StudentScore], Optional[str]]:
-        names = list(students.keys())
-        remaining = names[:]
-        results: Dict[str, StudentScore] = {}
-        last_response_id: Optional[str] = None
-
-        for attempt in range(self.MAX_RETRIES):
-            if not remaining:
-                break
-
-            batch_students = {name: students[name] for name in remaining}
-            input_content = self._build_contextual_students_content(batch_students, include_standard=True)
-            if self.context_mode == "chain":
-                instructions = (
-                    f"基于前面的评分标准，为以下 {len(remaining)} 名学生评分。\n"
-                    f"学生：{', '.join(remaining)}\n"
-                    "要求：\n"
-                    "1. 严格按照评分标准打分\n"
-                    "2. 保持分数一致性\n"
-                    "3. 为每位学生提供评分依据\n"
-                    "\n输出格式（严格 JSON）：\n"
-                    "{\n"
-                    "  \"student_scores\": {\n"
-                    "    \"张三\": {\"score\": 80, \"scoring_criteria\": \"...\"}\n"
-                    "  }\n"
-                    "}"
-                )
-            else:
-                instructions = (
-                    f"基于前面的评分标准和参考样本，为以下 {len(remaining)} 名学生评分。\n"
-                    f"学生：{', '.join(remaining)}\n"
-                    "要求：\n"
-                    "1. 严格按照评分标准打分\n"
-                    "2. 保持分数一致性\n"
-                    "3. 为每位学生提供评分依据\n"
-                    "\n输出格式（严格 JSON）：\n"
-                    "{\n"
-                    "  \"student_scores\": {\n"
-                    "    \"张三\": {\"score\": 80, \"scoring_criteria\": \"...\"}\n"
-                    "  }\n"
-                    "}"
-                )
-
+        names = list(students)
+        content = self._build_contextual_students_content(students, include_standard=True)
+        instructions = (
+            f"按评分标准为以下 {len(names)} 名学生评分：{', '.join(names)}。\n"
+            f"本次满分 {self.maximum:g} 分，按题干分值计分，逐人给出依据。\n"
+            '输出严格 JSON，以学生姓名为键，例如 {"student_scores": '
+            '{"张三": {"score": 0, "scoring_criteria": "..."}}}'
+        )
+        invalid_output = False
+        for attempt in self._attempts():
             try:
                 result = self.llm_client.create_response_with_context(
-                    input_content=input_content,
+                    input_content=content,
                     model=self.gen_model,
                     context_mode=self.context_mode,
                     context_response_id=self._context.grading_response_id,
                     last_response_id=previous_response_id,
                     instructions=instructions,
-                    temperature=0.6,
-                    max_tokens=4096,
+                    temperature=self.temperature_gen,
+                    max_tokens=self.max_tokens_gen,
+                    json_schema=grading_schema(names, maximum=self.maximum),
                 )
             except Exception as exc:
-                logging.error("Batch grading failed (attempt %s): %s", attempt + 1, exc)
+                logging.error("Batch grading failed (attempt %s): %s", attempt + 1, type(exc).__name__)
                 continue
 
-            parsed = result.parsed_json if isinstance(result.parsed_json, dict) else {}
-            validation = validate_grade_payload(parsed, remaining)
+            validation = validate_grade_payload(result.parsed_json, names, self.maximum)
             if not validation.ok:
                 logging.warning("Grade payload validation failed: %s", validation.error)
+                invalid_output = True
                 continue
 
-            scores = parsed.get("student_scores", {})
-
-            newly_scored: List[str] = []
-            for name in remaining:
-                if name not in scores:
-                    continue
-                data = scores[name]
-                if isinstance(data, dict):
-                    score_value = data.get("score", 0)
-                    criteria = data.get("scoring_criteria", "")
-                else:
-                    score_value = data
-                    criteria = ""
-
-                score = StudentScore(
-                    name=name,
-                    score=float(score_value),
-                    criteria=str(criteria or ""),
-                )
-                results[name] = score
+            results = []
+            for name in names:
+                data = result.parsed_json["student_scores"][name]
+                score = StudentScore(name, float(data["score"]), data["scoring_criteria"])
                 self._save_score(score)
-                newly_scored.append(name)
+                results.append(score)
+            return results, result.response_id
 
-            last_response_id = result.response_id
-            remaining = [name for name in remaining if name not in newly_scored]
-
-        if remaining:
-            raise GradingError(
-                f"评分失败，已重试 {self.MAX_RETRIES} 次: {', '.join(remaining)}"
-            )
-
-        return [results[name] for name in names if name in results], last_response_id
+        if not invalid_output:
+            raise GradingError(f"模型请求失败，已尝试 {self.MAX_RETRIES} 次")
+        if len(names) == 1:
+            failed = StudentScore(names[0], None, success=False, error="模型输出校验失败，需人工核验")
+            self._save_score(failed)
+            return [failed], previous_response_id
+        half = len(names) // 2
+        left, first_id = self._grade_batch({k: students[k] for k in names[:half]}, previous_response_id)
+        next_id = first_id if self.context_mode == "chain" else previous_response_id
+        right, last_id = self._grade_batch({k: students[k] for k in names[half:]}, next_id)
+        return left + right, last_id
 
     def _save_score(self, score: StudentScore) -> None:
         with self._lock:
             self._scores[score.name] = score
             if self.on_score_update:
                 payload = {
-                    name: {"score": item.score, "scoring_criteria": item.criteria}
+                    name: item.as_detail()
                     for name, item in self._scores.items()
                 }
                 self.on_score_update(payload, [score.name])

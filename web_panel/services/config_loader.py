@@ -1,6 +1,5 @@
 from sqlalchemy.orm import Session
 from .. import schemas, crud
-import argparse
 import sys
 import os
 from pathlib import Path
@@ -75,6 +74,7 @@ def get_default_configs():
         {"key": "number_prepare_min", "value": 3, "type": "int", "group": "Grading", "description": "用来生成改分标准和参考分数的学生作业数量"},
         {"key": "number_gen_max", "value": 3, "type": "int", "group": "Grading", "description": "生成单个学生分数时用来参考的学生-分数对的数量"},
         {"key": "number_gen_min", "value": 1, "type": "int", "group": "Grading", "description": "生成单个学生分数时用来参考的学生-分数对的数量"},
+        {"key": "write_grading_comments", "value": True, "type": "bool", "group": "Grading", "description": "写分时将评分依据回填至超星模板「作业批语」列"},
         {"key": "pulling_students_up", "value": True, "type": "bool", "group": "Grading", "description": "是否要捞学生一把"},
         {"key": "plagiarism_exempt_students", "value": [], "type": "list", "group": "Grading", "description": "抄袭惩罚全局豁免学生名单（每行一个姓名）"},
         {"key": "normalized_min", "value": 60, "type": "int", "group": "Grading", "description": "缩放的最高分"},
@@ -106,7 +106,7 @@ def get_default_configs():
         {"key": "retry_backoff_sec", "value": 1.0, "type": "float", "group": "LLM", "description": "重试退避秒数"},
         {"key": "request_timeout", "value": 10, "type": "int", "group": "Network", "description": "HTTP请求超时(秒)"},
         {"key": "login_wait_timeout", "value": 300000, "type": "int", "group": "Network", "description": "登录等待超时(毫秒)"},
-        {"key": "data_root_dir", "value": "./homework", "type": "str", "group": "Storage", "description": "作业存储根目录"},
+        {"key": "data_root_dir", "value": os.getenv("DATA_ROOT_DIR", "./homework"), "type": "str", "group": "Storage", "description": "作业存储根目录"},
         {"key": "login_url", "value": "https://passport2.chaoxing.com/", "type": "str", "group": "Crawler", "description": "登录页面URL"},
     ]
     return configs

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from datetime import timedelta
@@ -26,6 +26,17 @@ async def login_for_access_token(
     response.set_cookie(
         key="access_token",
         value=access_token,
-        samesite="lax",
+        httponly=True, path="/", samesite="lax",
     )
     return {"access_token": access_token, "token_type": "bearer"}
+
+
+@router.get("/auth/me")
+def current_user(request: Request, user=Depends(dependencies.get_current_user)):
+    return {"username": user.username, "auth_disabled": dependencies.local_bypass(request)}
+
+
+@router.post("/auth/logout")
+def logout(response: Response):
+    response.delete_cookie("access_token", path="/", httponly=True, samesite="lax")
+    return {"ok": True}
