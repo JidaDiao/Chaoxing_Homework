@@ -2,13 +2,17 @@
 .env
 .env.local
 .env.*.local
+.env.*
 
 # Python
 __pycache__/
+.pytest_cache/
+.ruff_cache/
 *.py[cod]
 *$py.class
 *.so
 .Python
+.python-version
 build/
 develop-eggs/
 dist/
@@ -31,6 +35,13 @@ venv/
 ENV/
 env/
 .venv
+
+# Node.js
+node_modules/
+src/autograde-pro/node_modules/
+src/autograde-pro/dist/
+src/autograde-pro/build/
+src/autograde-pro/.vite/
 
 # IDE
 .vscode/
@@ -67,12 +78,19 @@ logs/
 *.tmp
 *.temp
 .cache/
+.playwright-temp/
 
 # Homework Data (Student Data Should Not Be Committed)
 homework/
 
 # Local tooling and work-in-progress docs
 .codex/
+.gemini/
+.geminiignore
+.specify/
 AGENTS.md
 doc/
 specs/001-responses-api-migration/
+
+# Web Panel Database
+web_panel.db

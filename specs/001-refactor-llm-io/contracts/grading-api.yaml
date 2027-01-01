@@ -1,0 +1,196 @@
+openapi: 3.0.3
+info:
+  title: LLM Grading API
+  version: 1.0.0
+paths:
+  /grading/prepare:
+    post:
+      summary: Generate grading standard and sample scores
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepareRequest'
+      responses:
+        '200':
+          description: Prepare result with grading standard and sample scores
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrepareResponse'
+        '422':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /grading/grade:
+    post:
+      summary: Grade answers with an existing grading standard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GradeRequest'
+      responses:
+        '200':
+          description: Batch grading result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GradeResponse'
+        '422':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  schemas:
+    PrepareRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - question_stem
+        - samples
+      properties:
+        question_stem:
+          type: string
+        samples:
+          type: array
+          items:
+            $ref: '#/components/schemas/StudentAnswer'
+        config:
+          $ref: '#/components/schemas/LLMConfig'
+    GradeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - grading_standard
+        - answers
+      properties:
+        grading_standard:
+          type: string
+        answers:
+          type: array
+          items:
+            $ref: '#/components/schemas/StudentAnswer'
+        config:
+          $ref: '#/components/schemas/LLMConfig'
+    PrepareResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - grading_standard
+        - student_scores
+      properties:
+        grading_standard:
+          type: string
+        student_scores:
+          $ref: '#/components/schemas/StudentScores'
+    GradeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - student_scores
+      properties:
+        student_scores:
+          $ref: '#/components/schemas/StudentScores'
+    StudentAnswer:
+      type: object
+      additionalProperties: false
+      required:
+        - student_id
+        - content_type
+        - content
+      properties:
+        student_id:
+          type: string
+        content_type:
+          type: string
+          enum: [text, image, mixed]
+        content:
+          type: string
+    StudentScores:
+      type: object
+      additionalProperties:
+        $ref: '#/components/schemas/StudentScore'
+      description: Map keyed by input student identifiers
+    StudentScore:
+      type: object
+      additionalProperties: false
+      required:
+        - score
+        - scoring_criteria
+      properties:
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        scoring_criteria:
+          type: string
+    LLMConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        llm_backend:
+          type: string
+          enum: [responses, completions]
+        llm_context_mode:
+          type: string
+          enum: [shared, chain, independent]
+        llm_concurrency:
+          type: integer
+          minimum: 1
+        llm_batch_size:
+          type: integer
+          minimum: 1
+        llm_prepare_sample_count:
+          type: integer
+          minimum: 1
+        llm_fewshot_count:
+          type: integer
+          minimum: 0
+        prepare_system_prompt:
+          type: string
+        few_shot_learning_system_prompt:
+          type: string
+        temperature_prepare:
+          type: number
+        temperature_gen:
+          type: number
+        max_tokens_prepare:
+          type: integer
+        max_tokens_gen:
+          type: integer
+        top_p_prepare:
+          type: number
+        top_p_gen:
+          type: number
+        presence_penalty_prepare:
+          type: number
+        presence_penalty_gen:
+          type: number
+        frequency_penalty_prepare:
+          type: number
+        frequency_penalty_gen:
+          type: number
+        retry_max:
+          type: integer
+          minimum: 0
+        retry_backoff_sec:
+          type: number
+          minimum: 0
+    Error:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+        message:
+          type: string

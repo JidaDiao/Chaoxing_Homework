@@ -1,0 +1,818 @@
+import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { AssignmentPlagiarismReview, ChaoxingAssignment, ChaoxingClass, ChaoxingCourse, PlagiarismPenalty } from '../types';
+import { mockApi } from '../services/mockApi';
+import { Button } from './ui/Button';
+import { UploadStatusBadge } from './UploadStatusBadge';
+
+type PenaltyMode = 'cap' | 'deduct';
+
+const normalizeStudentNames = (value: string | string[]): string[] => {
+  const rawItems = Array.isArray(value) ? value : [value];
+  const names = rawItems.flatMap(item => String(item ?? '').split(/[\n,，、\s]+/));
+  return Array.from(new Set(names.map(name => name.trim()).filter(Boolean)));
+};
+
+export const GradeHomeworkView: React.FC = () => {
+  const [activeCourseId, setActiveCourseId] = useState<string | null>(null);
+  const [activeClassId, setActiveClassId] = useState<string | null>(null);
+  const [courses, setCourses] = useState<ChaoxingCourse[]>([]);
+  const [classes, setClasses] = useState<ChaoxingClass[]>([]);
+  const [assignments, setAssignments] = useState<ChaoxingAssignment[]>([]);
+  const [selectedAssignmentIds, setSelectedAssignmentIds] = useState<Set<string>>(new Set());
+  const [isUploading, setIsUploading] = useState(false);
+  const [reviewAssignments, setReviewAssignments] = useState<AssignmentPlagiarismReview[]>([]);
+  const [activeReviewId, setActiveReviewId] = useState<string | null>(null);
+  const [showPenaltyReview, setShowPenaltyReview] = useState(false);
+  const [selectedPenaltyGroups, setSelectedPenaltyGroups] = useState<Set<string>>(new Set());
+  const [penaltyMode, setPenaltyMode] = useState<PenaltyMode>('cap');
+  const [penaltyAmount, setPenaltyAmount] = useState(59);
+  const [imageSimilarityEnabled, setImageSimilarityEnabled] = useState(false);
+  const [exemptStudentNames, setExemptStudentNames] = useState<string[]>([]);
+  const [exemptStudentDraft, setExemptStudentDraft] = useState('');
+  const [isSavingExemptStudents, setIsSavingExemptStudents] = useState(false);
+  const selectedAssignmentsInView = assignments.filter(a => selectedAssignmentIds.has(a.id));
+  const isAllAssignmentsSelected = assignments.length > 0 && selectedAssignmentsInView.length === assignments.length;
+  const selectedAssignment = selectedAssignmentsInView.length === 1 ? selectedAssignmentsInView[0] : null;
+
+  const resolveAssignmentStatus = (assignment: ChaoxingAssignment) => {
+    const rawStatus = assignment.status && String(assignment.status).trim().length > 0 && assignment.status !== 'unknown'
+      ? assignment.status
+      : '';
+    return rawStatus ? rawStatus : (assignment.pending_count === 0 ? 'graded' : 'ungraded');
+  };
+  const invalidUploadAssignments = selectedAssignmentsInView.filter(
+    assignment => resolveAssignmentStatus(assignment) !== 'graded'
+  );
+  const canUpload = selectedAssignmentIds.size > 0 && invalidUploadAssignments.length === 0;
+
+  useEffect(() => {
+    mockApi.dataGetCourses().then(setCourses).catch(console.error);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    mockApi.getPlagiarismExemptStudents().then((names) => {
+      if (cancelled) return;
+      setExemptStudentNames(names);
+      setExemptStudentDraft(names.join('\n'));
+    }).catch(console.error);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (activeCourseId) {
+      const requestedCourseId = activeCourseId;
+      setClasses([]);
+      setActiveClassId('');
+      setSelectedAssignmentIds(new Set<string>());
+      mockApi.dataGetClasses(requestedCourseId).then((data) => {
+        if (!cancelled && requestedCourseId === activeCourseId) {
+          setClasses(data);
+        }
+      }).catch(console.error);
+    } else {
+      setClasses([]);
+      setActiveClassId('');
+      setSelectedAssignmentIds(new Set<string>());
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCourseId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (activeClassId) {
+      const requestedClassId = activeClassId;
+      setAssignments([]);
+      mockApi.dataGetAssignments(requestedClassId).then((data) => {
+        if (!cancelled && requestedClassId === activeClassId) {
+          setAssignments(data);
+        }
+      }).catch(console.error);
+    } else {
+      setAssignments([]);
+      setSelectedAssignmentIds(new Set<string>());
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeClassId]);
+
+  const handleStartGrade = async () => {
+    if (selectedAssignmentIds.size === 0) {
+      alert('请选择作业进行自动批改');
+      return;
+    }
+    try {
+      const ids = Array.from(selectedAssignmentIds) as string[];
+      const results = await Promise.allSettled(
+        ids.map(id => mockApi.createTask('grade', id))
+      );
+      const failed = results.filter(r => r.status === 'rejected');
+      if (failed.length > 0) {
+        alert(`部分任务创建失败：${failed.length}/${ids.length}`);
+      } else {
+        alert('批改任务已创建，请前往【任务管理】查看进度');
+      }
+    } catch (e: any) {
+      alert(e.message || '创建失败');
+    }
+  };
+
+  const refreshAssignments = async () => {
+    if (!activeClassId) return;
+    try {
+      const data = await mockApi.dataGetAssignments(activeClassId);
+      setAssignments(data);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleUploadTemplate = async () => {
+    if (selectedAssignmentIds.size === 0) {
+      alert('请选择作业进行上传');
+      return;
+    }
+    if (invalidUploadAssignments.length > 0) {
+      const invalidNames = invalidUploadAssignments.map(a => a.name).join('、');
+      alert(`包含未批改作业，无法上传：${invalidNames}`);
+      return;
+    }
+    setIsUploading(true);
+    try {
+      const ids = Array.from(selectedAssignmentIds) as string[];
+      const review = await mockApi.reviewPlagiarismGroups(ids, imageSimilarityEnabled);
+      const exemptNames = await mockApi.getPlagiarismExemptStudents();
+      setExemptStudentNames(exemptNames);
+      setExemptStudentDraft(exemptNames.join('\n'));
+      const groups = review.assignments.flatMap(item => item.groups);
+      if (groups.length === 0) {
+        await submitUpload(ids, {}, review.review_id || null);
+      } else {
+        setReviewAssignments(review.assignments);
+        setActiveReviewId(review.review_id || null);
+        const saved = review.saved_decision;
+        setSelectedPenaltyGroups(new Set<string>(saved?.selected_group_keys || []));
+        if (saved?.penalty_mode === 'cap' || saved?.penalty_mode === 'deduct') {
+          setPenaltyMode(saved.penalty_mode);
+        }
+        if (typeof saved?.penalty_amount === 'number') {
+          setPenaltyAmount(saved.penalty_amount);
+        }
+        setShowPenaltyReview(true);
+      }
+    } catch (e: any) {
+      alert(e.message || '上传失败');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const submitUpload = async (
+    ids: string[],
+    penalties: Record<string, PlagiarismPenalty>,
+    reviewId?: string | null,
+  ) => {
+    await mockApi.uploadAssignmentTemplates(ids, penalties, reviewId);
+    alert(`上传任务已创建（${ids.length} 个作业），请前往【任务管理】查看进度`);
+    await refreshAssignments();
+  };
+
+  const buildSelectedPenalties = (): Record<string, PlagiarismPenalty> => {
+    const penalties: Record<string, PlagiarismPenalty> = {};
+    const exemptNames = new Set(exemptStudentNames);
+    reviewAssignments.forEach((assignment) => {
+      const students = new Set<string>();
+      assignment.groups.forEach((group) => {
+        if (selectedPenaltyGroups.has(`${assignment.assignment_id}:${group.group_id}`)) {
+          group.students.forEach((name) => {
+            const studentName = String(name).trim();
+            if (studentName && !exemptNames.has(studentName)) {
+              students.add(studentName);
+            }
+          });
+        }
+      });
+      if (students.size > 0) {
+        penalties[assignment.assignment_id] = {
+          students: Array.from(students),
+          mode: penaltyMode,
+          amount: penaltyAmount,
+        };
+      }
+    });
+    return penalties;
+  };
+
+  const persistExemptStudents = async (names: string[]) => {
+    const normalized = normalizeStudentNames(names);
+    setIsSavingExemptStudents(true);
+    try {
+      await mockApi.updatePlagiarismExemptStudents(normalized);
+      setExemptStudentNames(normalized);
+      setExemptStudentDraft(normalized.join('\n'));
+    } finally {
+      setIsSavingExemptStudents(false);
+    }
+  };
+
+  const handleSaveExemptStudents = async () => {
+    try {
+      await persistExemptStudents(normalizeStudentNames(exemptStudentDraft));
+    } catch (e: any) {
+      alert(e.message || '保存豁免名单失败');
+    }
+  };
+
+  const handleAddExemptStudent = async (name: string) => {
+    const [studentName] = normalizeStudentNames(name);
+    if (!studentName || isSavingExemptStudents) return;
+    const draftNames = normalizeStudentNames(exemptStudentDraft);
+    if (exemptStudentNames.includes(studentName) && draftNames.includes(studentName)) return;
+    const nextNames = normalizeStudentNames([...draftNames, studentName]);
+    try {
+      await persistExemptStudents(nextNames);
+    } catch (e: any) {
+      alert(e.message || '加入豁免名单失败');
+    }
+  };
+
+  const saveReviewDecision = async (status: 'draft' | 'uploaded' | 'skipped') => {
+    if (!activeReviewId) return;
+    await mockApi.savePlagiarismReviewDecision(activeReviewId, {
+      selected_group_keys: Array.from(selectedPenaltyGroups),
+      plagiarism_penalties: buildSelectedPenalties(),
+      penalty_mode: penaltyMode,
+      penalty_amount: penaltyAmount,
+      status,
+    });
+  };
+
+  useEffect(() => {
+    if (!showPenaltyReview || !activeReviewId) return;
+    const timer = window.setTimeout(() => {
+      saveReviewDecision('draft').catch(console.error);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [showPenaltyReview, activeReviewId, selectedPenaltyGroups, penaltyMode, penaltyAmount, reviewAssignments, exemptStudentNames]);
+
+  const handleConfirmPenaltyUpload = async () => {
+    setIsUploading(true);
+    try {
+      const ids = Array.from(selectedAssignmentIds) as string[];
+      const penalties = buildSelectedPenalties();
+      await saveReviewDecision('uploaded');
+      await submitUpload(ids, penalties, activeReviewId);
+      setShowPenaltyReview(false);
+      setReviewAssignments([]);
+      setSelectedPenaltyGroups(new Set<string>());
+      setActiveReviewId(null);
+    } catch (e: any) {
+      alert(e.message || '上传失败');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const handleSkipPenaltyUpload = async () => {
+    setIsUploading(true);
+    try {
+      const ids = Array.from(selectedAssignmentIds) as string[];
+      if (activeReviewId) {
+        await mockApi.savePlagiarismReviewDecision(activeReviewId, {
+          selected_group_keys: Array.from(selectedPenaltyGroups),
+          plagiarism_penalties: {},
+          penalty_mode: penaltyMode,
+          penalty_amount: penaltyAmount,
+          status: 'skipped',
+        }).catch(() => undefined);
+      }
+      await submitUpload(ids, {}, activeReviewId);
+      setShowPenaltyReview(false);
+      setReviewAssignments([]);
+      setSelectedPenaltyGroups(new Set<string>());
+      setActiveReviewId(null);
+    } catch (e: any) {
+      alert(e.message || '上传失败');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const togglePenaltyGroup = (assignmentId: string, groupId: string) => {
+    const key = `${assignmentId}:${groupId}`;
+    const next = new Set(selectedPenaltyGroups);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    setSelectedPenaltyGroups(next);
+  };
+
+  const replacePenaltyGroups = (keys: Set<string>) => {
+    setSelectedPenaltyGroups(new Set(keys));
+  };
+
+  const toggleAssignmentSelection = (id: string) => {
+    const next = new Set<string>(selectedAssignmentIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setSelectedAssignmentIds(next);
+  };
+
+  const toggleAllAssignments = () => {
+    const next = new Set<string>(selectedAssignmentIds);
+    if (isAllAssignmentsSelected) {
+      assignments.forEach(a => next.delete(a.id));
+    } else {
+      assignments.forEach(a => next.add(a.id));
+    }
+    setSelectedAssignmentIds(next);
+  };
+
+  return (
+    <div className="h-full flex flex-col max-w-[1600px] mx-auto p-4 gap-6">
+      <div className="gb-card p-6 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-gradient-to-r from-white to-slate-50">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
+            <svg className="w-6 h-6 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+            作业批改
+          </h2>
+          <p className="text-slate-500 text-sm mt-1">仅显示数据库已存在的数据，选择作业后创建批改任务。</p>
+        </div>
+      </div>
+
+      <div className="flex-1 grid grid-cols-1 md:grid-cols-3 gap-4 min-h-0">
+        <SelectionColumn title="课程列表" count={courses.length} showSelectAll={false}>
+          {courses.map(c => (
+            <SelectionItem
+              key={c.id}
+              title={c.name}
+              subtitle={c.course_url ? 'Link Available' : c.teacher}
+              isActive={activeCourseId === c.id}
+              onClick={() => setActiveCourseId(c.id)}
+              showCheckbox={false}
+            />
+          ))}
+        </SelectionColumn>
+
+        <SelectionColumn
+          title="班级列表"
+          count={classes.length}
+          emptyText={activeCourseId ? '该课程暂无班级' : '请先选择左侧课程'}
+          showSelectAll={false}
+        >
+          {classes.map(c => (
+            <SelectionItem
+              key={c.id}
+              title={c.name}
+              isActive={activeClassId === c.id}
+              onClick={() => setActiveClassId(c.id)}
+              showCheckbox={false}
+            />
+          ))}
+        </SelectionColumn>
+
+        <SelectionColumn
+          title="作业列表"
+          count={assignments.length}
+          selectedCount={selectedAssignmentsInView.length}
+          emptyText={activeClassId ? '该班级暂无作业' : '请先选择中间班级'}
+          onSelectAll={toggleAllAssignments}
+          isAllSelected={isAllAssignmentsSelected}
+          showSelectAll
+        >
+          {assignments.map(a => {
+            const inferredStatus = resolveAssignmentStatus(a);
+            return (
+              <SelectionItem
+                key={a.id}
+                title={a.name}
+                subtitle={
+                  `状态: ${inferredStatus}${
+                    a.pending_count !== undefined && a.pending_count !== null
+                      ? ` · 未批改 ${a.pending_count}`
+                      : ''
+                  }`
+                }
+                statusColor={
+                  inferredStatus === 'graded' ? 'text-emerald-600' :
+                  inferredStatus === 'ungraded' ? 'text-amber-600' :
+                  inferredStatus === 'pending' ? 'text-blue-600' : 'text-slate-500'
+                }
+                statusBadge={<UploadStatusBadge status={a.upload_status} uploadedAt={a.uploaded_at} />}
+                isSelected={selectedAssignmentIds.has(a.id)}
+                onCheck={() => toggleAssignmentSelection(a.id)}
+                showCheckbox
+                onClick={() => toggleAssignmentSelection(a.id)}
+              />
+            );
+          })}
+        </SelectionColumn>
+      </div>
+
+      <div className="h-16 gb-card flex items-center justify-between px-6 bg-white border-t border-slate-200 shadow-sm">
+        <div className="text-sm text-slate-600">
+          已选择 <span className="text-slate-900 font-bold">{selectedAssignmentIds.size}</span> 份作业
+          {invalidUploadAssignments.length > 0 && (
+            <span className="ml-3 text-amber-600">
+              包含 {invalidUploadAssignments.length} 个未批改作业，上传已禁用
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-3">
+          <label className="hidden md:flex items-center gap-2 text-xs text-slate-600">
+            <input
+              type="checkbox"
+              checked={imageSimilarityEnabled}
+              onChange={(event) => setImageSimilarityEnabled(event.target.checked)}
+            />
+            深度图片相似
+          </label>
+          <Button
+            variant="secondary"
+            disabled={!canUpload}
+            onClick={handleUploadTemplate}
+            className="px-6"
+            isLoading={isUploading}
+          >
+            {selectedAssignmentIds.size === 1 && selectedAssignment?.upload_status === '上传失败'
+              ? '重试上传'
+              : '上传批量模板'}
+          </Button>
+          <Button
+            variant="primary"
+            disabled={selectedAssignmentIds.size === 0}
+            onClick={handleStartGrade}
+            className="px-8"
+          >
+            开始批改
+          </Button>
+        </div>
+      </div>
+
+      {showPenaltyReview && (
+        <PenaltyReviewPanel
+          assignments={reviewAssignments}
+          selectedGroups={selectedPenaltyGroups}
+          penaltyMode={penaltyMode}
+          penaltyAmount={penaltyAmount}
+          exemptStudentNames={exemptStudentNames}
+          exemptStudentDraft={exemptStudentDraft}
+          isSubmitting={isUploading}
+          isSavingExemptStudents={isSavingExemptStudents}
+          onToggleGroup={togglePenaltyGroup}
+          onReplaceGroups={replacePenaltyGroups}
+          onModeChange={setPenaltyMode}
+          onAmountChange={setPenaltyAmount}
+          onExemptStudentDraftChange={setExemptStudentDraft}
+          onSaveExemptStudents={handleSaveExemptStudents}
+          onAddExemptStudent={handleAddExemptStudent}
+          onCancel={() => setShowPenaltyReview(false)}
+          onConfirm={handleConfirmPenaltyUpload}
+          onSkipPenalty={handleSkipPenaltyUpload}
+        />
+      )}
+    </div>
+  );
+};
+
+const PenaltyReviewPanel: React.FC<{
+  assignments: AssignmentPlagiarismReview[];
+  selectedGroups: Set<string>;
+  penaltyMode: PenaltyMode;
+  penaltyAmount: number;
+  exemptStudentNames: string[];
+  exemptStudentDraft: string;
+  isSubmitting: boolean;
+  isSavingExemptStudents: boolean;
+  onToggleGroup: (assignmentId: string, groupId: string) => void;
+  onReplaceGroups: (keys: Set<string>) => void;
+  onModeChange: (mode: PenaltyMode) => void;
+  onAmountChange: (amount: number) => void;
+  onExemptStudentDraftChange: (value: string) => void;
+  onSaveExemptStudents: () => void;
+  onAddExemptStudent: (name: string) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+  onSkipPenalty: () => void;
+}> = ({
+  assignments,
+  selectedGroups,
+  penaltyMode,
+  penaltyAmount,
+  exemptStudentNames,
+  exemptStudentDraft,
+  isSubmitting,
+  isSavingExemptStudents,
+  onToggleGroup,
+  onReplaceGroups,
+  onModeChange,
+  onAmountChange,
+  onExemptStudentDraftChange,
+  onSaveExemptStudents,
+  onAddExemptStudent,
+  onCancel,
+  onConfirm,
+  onSkipPenalty,
+}) => {
+  const groupCount = assignments.reduce((total, item) => total + item.groups.length, 0);
+  const selectedCount = selectedGroups.size;
+  const groupKeys = (confidences?: Set<string>) => {
+    const keys = new Set<string>();
+    assignments.forEach((assignment) => {
+      assignment.groups.forEach((group) => {
+        if (!confidences || confidences.has(group.confidence)) {
+          keys.add(`${assignment.assignment_id}:${group.group_id}`);
+        }
+      });
+    });
+    return keys;
+  };
+  const confidenceCounts = assignments.reduce(
+    (counts, assignment) => {
+      assignment.groups.forEach((group) => {
+        const confidence = group.confidence === 'hard' || group.confidence === 'strong' ? group.confidence : 'weak';
+        counts[confidence] += 1;
+      });
+      return counts;
+    },
+    { hard: 0, strong: 0, weak: 0 },
+  );
+  const exemptSet = new Set(exemptStudentNames);
+
+  if (typeof document === 'undefined') {
+    return null;
+  }
+
+  return createPortal(
+    <div className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4">
+      <div className="w-full max-w-5xl max-h-[88vh] bg-white rounded-lg border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-4">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900">上传前抄袭组确认</h3>
+            <p className="text-sm text-slate-600 mt-1">
+              已找到 {groupCount} 个疑似组，默认不扣分。勾选和惩罚方式会自动保存，最终上传时才会应用。
+            </p>
+          </div>
+          <Button variant="ghost" size="sm" onClick={onCancel} disabled={isSubmitting}>关闭</Button>
+        </div>
+
+        <div className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center gap-3">
+          <span className="text-sm font-medium text-slate-700">惩罚方式</span>
+          <select
+            className="gb-input rounded px-3 py-2 text-sm"
+            value={penaltyMode}
+            onChange={(event) => onModeChange(event.target.value as PenaltyMode)}
+          >
+            <option value="cap">封顶</option>
+            <option value="deduct">扣分</option>
+          </select>
+          <input
+            className="gb-input rounded px-3 py-2 text-sm w-24"
+            type="number"
+            min={0}
+            max={100}
+            value={penaltyAmount}
+            onChange={(event) => onAmountChange(Number(event.target.value))}
+          />
+          <span className="text-xs text-slate-500">
+            当前选择 {selectedCount} 组；封顶表示最终分不高于该值，扣分表示在当前模板分上扣除。
+          </span>
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <span className="text-xs text-slate-500">
+              硬 {confidenceCounts.hard} · 强 {confidenceCounts.strong} · 弱 {confidenceCounts.weak}
+            </span>
+            <Button size="xs" variant="secondary" onClick={() => onReplaceGroups(groupKeys())} disabled={isSubmitting || groupCount === 0}>
+              全选全部
+            </Button>
+            <Button size="xs" variant="secondary" onClick={() => onReplaceGroups(groupKeys(new Set(['hard'])))} disabled={isSubmitting || confidenceCounts.hard === 0}>
+              只选硬证据
+            </Button>
+            <Button size="xs" variant="secondary" onClick={() => onReplaceGroups(groupKeys(new Set(['hard', 'strong'])))} disabled={isSubmitting || confidenceCounts.hard + confidenceCounts.strong === 0}>
+              选硬/强证据
+            </Button>
+            <Button size="xs" variant="ghost" onClick={() => onReplaceGroups(new Set())} disabled={isSubmitting || selectedCount === 0}>
+              清空
+            </Button>
+          </div>
+        </div>
+
+        <div className="px-5 py-3 border-b border-slate-200 bg-white">
+          <div className="rounded-lg border border-emerald-100 bg-emerald-50/60 p-3 grid gap-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-start">
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold text-slate-900">全局豁免学生</span>
+                <span className="text-xs rounded-full bg-white px-2 py-0.5 text-emerald-700 border border-emerald-100">
+                  已生效 {exemptStudentNames.length} 人
+                </span>
+              </div>
+              <p className="text-xs text-slate-600">
+                名单内学生即使出现在已勾选抄袭组里，也不会被本次或以后任意作业的抄袭惩罚影响。
+              </p>
+              <textarea
+                className="gb-input w-full min-h-20 rounded px-3 py-2 text-sm"
+                value={exemptStudentDraft}
+                onChange={(event) => onExemptStudentDraftChange(event.target.value)}
+                placeholder="每行一个学生姓名"
+                disabled={isSubmitting || isSavingExemptStudents}
+              />
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={onSaveExemptStudents}
+              isLoading={isSavingExemptStudents}
+              disabled={isSubmitting}
+              className="lg:mt-7"
+            >
+              保存全局名单
+            </Button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-auto p-5 space-y-5">
+          {assignments.map((assignment) => (
+            <section key={assignment.assignment_id} className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900">{assignment.assignment_title}</h4>
+                  <p className="text-xs text-slate-500">{assignment.student_count} 人 · {assignment.groups.length} 个疑似组</p>
+                </div>
+              </div>
+
+              {assignment.groups.map((group) => {
+                const key = `${assignment.assignment_id}:${group.group_id}`;
+                const checked = selectedGroups.has(key);
+                return (
+                  <div
+                    key={group.group_id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onToggleGroup(assignment.assignment_id, group.group_id)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        onToggleGroup(assignment.assignment_id, group.group_id);
+                      }
+                    }}
+                    className={`block rounded-lg border p-4 cursor-pointer transition-colors ${
+                      checked ? 'border-blue-300 bg-blue-50' : 'border-slate-200 bg-white hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      <input
+                        type="checkbox"
+                        className="mt-1 h-4 w-4"
+                        checked={checked}
+                        onClick={(event) => event.stopPropagation()}
+                        onChange={() => onToggleGroup(assignment.assignment_id, group.group_id)}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-900">{group.student_count} 人疑似同组</span>
+                          <span className="text-xs rounded-full bg-slate-100 px-2 py-0.5 text-slate-700">风险 {group.risk_score}</span>
+                          <span className="text-xs rounded-full bg-amber-50 px-2 py-0.5 text-amber-700">
+                            {group.confidence === 'hard' ? '硬证据' : group.confidence === 'strong' ? '强证据' : '弱证据'}
+                          </span>
+                        </div>
+                        <p className="text-sm text-slate-700 mt-2 break-words">{group.students.join('、')}</p>
+                        <div className="mt-3 grid gap-2 md:grid-cols-2">
+                          {group.evidence.map((evidence, index) => (
+                            <div key={`${evidence.type}-${index}`} className="rounded border border-slate-200 bg-white px-3 py-2">
+                              <div className="text-xs font-medium text-slate-900">{evidence.label}</div>
+                              <div className="text-xs text-slate-500 mt-1">{evidence.detail}</div>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {group.scores.map((score) => {
+                            const studentName = String(score.name).trim();
+                            const isExempt = exemptSet.has(studentName);
+                            return (
+                              <span
+                                key={score.name}
+                                className={`text-xs rounded px-2 py-1 flex items-center gap-1.5 ${
+                                  isExempt ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                <span>{score.name}: {score.current_score ?? '未批改'}</span>
+                                {isExempt ? (
+                                  <span className="font-medium">已豁免</span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="rounded bg-white px-1.5 py-0.5 text-blue-700 border border-blue-100 hover:bg-blue-50 disabled:text-slate-400 disabled:border-slate-200"
+                                    disabled={isSubmitting || isSavingExemptStudents}
+                                    onClick={(event) => {
+                                      event.preventDefault();
+                                      event.stopPropagation();
+                                      onAddExemptStudent(studentName);
+                                    }}
+                                  >
+                                    豁免
+                                  </button>
+                                )}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </section>
+          ))}
+        </div>
+
+        <div className="px-5 py-4 border-t border-slate-200 flex items-center justify-end gap-3 bg-white">
+          <Button variant="secondary" onClick={onCancel} disabled={isSubmitting}>取消上传</Button>
+          <Button variant="ghost" onClick={onSkipPenalty} isLoading={isSubmitting}>
+            不扣抄袭分，继续上传
+          </Button>
+          <Button variant="primary" onClick={onConfirm} isLoading={isSubmitting} disabled={selectedCount === 0}>
+            按勾选组上传
+          </Button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+};
+
+const SelectionColumn: React.FC<{
+  title: string;
+  count: number;
+  children: React.ReactNode;
+  emptyText?: string;
+  selectedCount?: number;
+  onSelectAll?: () => void;
+  isAllSelected?: boolean;
+  showSelectAll?: boolean;
+}> = ({ title, count, children, emptyText, selectedCount = 0, onSelectAll, isAllSelected, showSelectAll = false }) => (
+  <div className="flex flex-col gb-card h-full overflow-hidden bg-white">
+    <div className="px-4 py-3 border-b border-slate-200 flex justify-between items-center bg-slate-50">
+      <div className="flex items-center gap-2">
+        {showSelectAll ? (
+          <input
+            type="checkbox"
+            className="rounded bg-white border-slate-300 accent-blue-600"
+            checked={!!isAllSelected}
+            onChange={onSelectAll}
+          />
+        ) : null}
+        <span className="text-xs font-bold text-slate-600 uppercase tracking-wide">{title}</span>
+      </div>
+      <span className="text-[10px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded">
+        {showSelectAll ? `${selectedCount}/${count}` : count}
+      </span>
+    </div>
+    <div className="flex-1 overflow-y-auto p-2 space-y-1 custom-scrollbar relative">
+      {count === 0 ? (
+        <div className="absolute inset-0 flex items-center justify-center text-slate-400 text-xs italic">
+          {emptyText || '无数据'}
+        </div>
+      ) : children}
+    </div>
+  </div>
+);
+
+const SelectionItem: React.FC<{
+  title: string;
+  subtitle?: string;
+  isActive?: boolean;
+  isSelected?: boolean;
+  statusColor?: string;
+  statusBadge?: React.ReactNode;
+  onClick: () => void;
+  onCheck?: () => void;
+  showCheckbox?: boolean;
+}> = ({ title, subtitle, isActive, isSelected = false, statusColor, statusBadge, onClick, onCheck, showCheckbox = false }) => (
+  <div
+    className={`
+      flex items-center gap-3 p-3 rounded cursor-pointer transition-all border
+      ${isActive ? 'bg-blue-50 border-blue-200' : 'bg-white border-transparent hover:bg-slate-50 hover:border-slate-200'}
+    `}
+    onClick={onClick}
+  >
+    {showCheckbox ? (
+      <input
+        type="checkbox"
+        checked={isSelected}
+        onChange={(e) => { e.stopPropagation(); onCheck?.(); }}
+        className="w-4 h-4 rounded bg-white border-slate-300 accent-emerald-600 shrink-0"
+      />
+    ) : null}
+    <div className="flex-1 min-w-0">
+      <div className={`text-sm font-medium truncate ${isActive ? 'text-blue-700' : 'text-slate-700'}`}>{title}</div>
+      {subtitle && <div className={`text-xs truncate mt-0.5 ${statusColor || 'text-slate-500'}`}>{subtitle}</div>}
+    </div>
+    {statusBadge ? <div className="shrink-0">{statusBadge}</div> : null}
+    {isActive && <div className="w-1.5 h-1.5 rounded-full bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.35)]"></div>}
+  </div>
+);

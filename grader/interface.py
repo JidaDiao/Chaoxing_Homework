@@ -17,7 +17,16 @@ class IOpenAIClient(ABC):
         pass
     
     @abstractmethod
-    def create_completion(self, model: str, messages: List[Dict[str, Any]]) -> Any:
+    def create_completion(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        top_p: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+    ) -> Any:
         """创建聊天完成请求
         
         Args:
@@ -39,6 +48,28 @@ class IOpenAIClient(ABC):
         Returns:
             提取的JSON数据，如果提取失败则返回None
         """
+        pass
+
+
+class ILLMBackend(ABC):
+    """统一 LLM 后端接口，支持准备阶段与评分阶段"""
+
+    @abstractmethod
+    def create_prepare_result(
+        self,
+        samples: Dict[str, List[Dict[str, Any]]],
+        context: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """生成评分标准与样本评分结果"""
+        pass
+
+    @abstractmethod
+    def create_grade_result(
+        self,
+        answers: Dict[str, List[Dict[str, Any]]],
+        context: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """生成批量评分结果"""
         pass
 
 
@@ -197,11 +228,12 @@ class IFileManager(ABC):
     
     @staticmethod
     @abstractmethod
-    def save_grades(scores_to_save: Dict[str, float]) -> Dict[str, float]:
+    def save_grades(scores_to_save: Dict[str, float], base_dir: str = "") -> Dict[str, float]:
         """将成绩保存到Excel文件
         
         Args:
             scores_to_save: 需要保存的成绩字典
+            base_dir: Excel 模板所在目录
             
         Returns:
             保存的成绩字典
@@ -250,15 +282,19 @@ class IHomeworkProcessor(ABC):
         """
         pass
     
-    @staticmethod
     @abstractmethod
-    def process_student_answers(homework_data: Dict[str, Any], 
-                               message_builder: IMessageBuilder) -> Dict[str, List[Dict[str, Any]]]:
+    def process_student_answers(
+        self,
+        homework_data: Dict[str, Any],
+        message_builder: IMessageBuilder,
+        base_dir: str = "",
+    ) -> Dict[str, List[Dict[str, Any]]]:
         """处理学生答案
         
         Args:
             homework_data: 作业数据
             message_builder: 消息构建器实例
+            base_dir: 作业目录
             
         Returns:
             处理后的学生答案

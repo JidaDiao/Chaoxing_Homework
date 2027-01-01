@@ -1,8 +1,10 @@
 import re
 import json
 import logging
+import time
 from typing import Dict, List, Any, Tuple, Optional
 from .interface import IScoreProcessor, IOpenAIClient
+from .llm_validation import validate_prepare_payload, validate_grade_payload
 from utils import randomselect_uncorrected, randompop_corrected, context_few_shot_learning_prompt, pop_uncorrected
 from threading import Lock
 
@@ -30,6 +32,18 @@ class ScoreProcessor(IScoreProcessor):
                  gen_model: str,
                  number_prepare_min: int = 3,
                  number_gen_min: int = 2,
+                 temperature_prepare: float = 0.3,
+                 temperature_gen: float = 0.5,
+                 max_tokens_prepare: int = 4096,
+                 max_tokens_gen: int = 4096,
+                 top_p_prepare: float = 1.0,
+                 top_p_gen: float = 1.0,
+                 presence_penalty_prepare: float = 0.0,
+                 presence_penalty_gen: float = 0.0,
+                 frequency_penalty_prepare: float = 0.0,
+                 frequency_penalty_gen: float = 0.0,
+                 retry_max: int = 3,
+                 retry_backoff_sec: float = 1.0,
                  score_callback=None):  # 新增回调参数
         """初始化分数处理器
 
@@ -48,6 +62,18 @@ class ScoreProcessor(IScoreProcessor):
         self.gen_model = gen_model
         self.number_prepare_min = number_prepare_min
         self.number_gen_min = number_gen_min
+        self.temperature_prepare = temperature_prepare
+        self.temperature_gen = temperature_gen
+        self.max_tokens_prepare = max_tokens_prepare
+        self.max_tokens_gen = max_tokens_gen
+        self.top_p_prepare = top_p_prepare
+        self.top_p_gen = top_p_gen
+        self.presence_penalty_prepare = presence_penalty_prepare
+        self.presence_penalty_gen = presence_penalty_gen
+        self.frequency_penalty_prepare = frequency_penalty_prepare
+        self.frequency_penalty_gen = frequency_penalty_gen
+        self.retry_max = retry_max
+        self.retry_backoff_sec = retry_backoff_sec
         self.lock = Lock()
         self.score_callback = score_callback
 
@@ -68,6 +94,20 @@ class ScoreProcessor(IScoreProcessor):
         if final_scores:
             self.student_score_final = final_scores
 
+    def _extract_response_json(self, response: Any) -> Optional[Dict[str, Any]]:
+        parsed_json = getattr(response, "parsed_json", None)
+        if isinstance(parsed_json, dict):
+            return parsed_json
+        content = ""
+        if hasattr(response, "choices"):
+            try:
+                content = response.choices[0].message.content
+            except Exception:
+                content = ""
+        elif hasattr(response, "output_text"):
+            content = getattr(response, "output_text", "") or ""
+        return self.ai_client.extract_json_from_response(content)
+
     def context_prepare_prompt(self, selected_answers, system_prompt, num_answers):
         """
         准备上下文提示信息。
@@ -78,18 +118,8 @@ class ScoreProcessor(IScoreProcessor):
         :return: 准备好的上下文提示信息
         """
         context_prompt = system_prompt.copy()
-        for index, (key, value) in enumerate(selected_answers.items(), start=1):
+        for _, value in selected_answers.items():
             context_prompt += value
-            if index < (num_answers-1):
-                context_prompt.append({
-                    "role": "assistant",
-                    "content": f"第{index}轮：pass"
-                })
-            if index == (num_answers-1):
-                context_prompt.append({
-                    "role": "assistant",
-                    "content": f"第{index}轮：pass，下一次回复我将对所有学生进行打分，并提供打分依据和评分标准。"
-                })
         logging.info('准备上下文提示信息')
         return context_prompt
 
@@ -122,12 +152,35 @@ class ScoreProcessor(IScoreProcessor):
             response = self.ai_client.create_completion(
                 model=self.prepare_model,
                 messages=context_prompt,
+                temperature=self.temperature_prepare,
+                max_tokens=self.max_tokens_prepare,
+                top_p=self.top_p_prepare,
+                presence_penalty=self.presence_penalty_prepare,
+                frequency_penalty=self.frequency_penalty_prepare,
             )
-            response_content = self.ai_client.extract_json_from_response(
-                response.choices[0].message.content)
+            response_content = self._extract_response_json(response)
+            if response_content is None:
+                count += 1
+                if count % 2 == 0 and number > self.number_prepare_min:
+                    number -= 1
+                if self.retry_max and count >= self.retry_max:
+                    raise RuntimeError("准备阶段重试次数已耗尽")
+                if self.retry_backoff_sec > 0:
+                    time.sleep(self.retry_backoff_sec)
+                continue
+
+            validation = validate_prepare_payload(response_content, selected_keys)
+            if not validation.ok:
+                logging.warning("Prepare payload validation failed: %s", validation.error)
+                response_content = None
             count += 1
             if count % 2 == 0 and number > self.number_prepare_min:
                 number -= 1
+            if response_content is None:
+                if self.retry_max and count >= self.retry_max:
+                    raise RuntimeError("准备阶段重试次数已耗尽")
+                if self.retry_backoff_sec > 0:
+                    time.sleep(self.retry_backoff_sec)
 
         logging.info(response_content)
         student_scores = response_content['student_scores']
@@ -177,9 +230,15 @@ class ScoreProcessor(IScoreProcessor):
         count = 0
         while student_scores is None:
             # 大模型打分出错了，需要重新生成
-            selected_dict_corrected = randompop_corrected(
-                self.student_answers_prompt_corrected, number_gen
-            )  # 换一波学生样本重新打分
+            with self.lock:
+                corrected_snapshot = dict(self.student_answers_prompt_corrected)
+            selected_dict_corrected = {}
+            if corrected_snapshot:
+                sample_count = min(number_gen, len(corrected_snapshot))
+                if sample_count > 0:
+                    selected_dict_corrected = randompop_corrected(
+                        corrected_snapshot, sample_count
+                    )  # 换一波学生样本重新打分
             context_prompt = context_few_shot_learning_prompt(
                 selected_dict_uncorrected,
                 selected_dict_corrected,
@@ -188,14 +247,39 @@ class ScoreProcessor(IScoreProcessor):
             response = self.ai_client.create_completion(
                 model=self.gen_model,
                 messages=context_prompt,
+                temperature=self.temperature_gen,
+                max_tokens=self.max_tokens_gen,
+                top_p=self.top_p_gen,
+                presence_penalty=self.presence_penalty_gen,
+                frequency_penalty=self.frequency_penalty_gen,
             )
-            response_content = self.ai_client.extract_json_from_response(
-                response.choices[0].message.content)
-            # 有时候提取出来没有student_scores，而是直接返回了分数
-            try:
-                student_scores = response_content['student_scores']
-            except Exception as e:
-                student_scores = response_content
+            response_content = self._extract_response_json(response)
+            if response_content is None:
+                count += 1
+                if count % 2 == 0 and number_gen > self.number_gen_min:
+                    number_gen -= 1
+                if self.retry_max and count >= self.retry_max:
+                    raise RuntimeError("评分阶段重试次数已耗尽")
+                if self.retry_backoff_sec > 0:
+                    time.sleep(self.retry_backoff_sec)
+                continue
+
+            validation = validate_grade_payload(
+                response_content,
+                list(selected_dict_uncorrected.keys()),
+            )
+            if not validation.ok:
+                logging.warning("Grade payload validation failed: %s", validation.error)
+                count += 1
+                if count % 2 == 0 and number_gen > self.number_gen_min:
+                    number_gen -= 1
+                if self.retry_max and count >= self.retry_max:
+                    raise RuntimeError("评分阶段重试次数已耗尽")
+                if self.retry_backoff_sec > 0:
+                    time.sleep(self.retry_backoff_sec)
+                continue
+
+            student_scores = response_content.get('student_scores')
             logging.info(student_scores)
             count += 1
             if count % 2 == 0 and number_gen > self.number_gen_min:
@@ -204,23 +288,23 @@ class ScoreProcessor(IScoreProcessor):
         with self.lock:
             for _, (key, value) in enumerate(student_scores.items()):
                 self.student_score_final[key] = value
+
+            for _, (key, value) in enumerate(selected_dict_uncorrected.items()):
+                try:
+                    value_ = value.copy()
+                    value_.append(
+                        {
+                            "role": "assistant",
+                            "content": str({key: student_scores[key]}),
+                        }
+                    )
+                    self.student_answers_prompt_corrected[key] = value_
+                except Exception as e:
+                    logging.error(f"发生错误: {str(e)}")
             
             # 调用回调函数
             if self.score_callback:
                 self.score_callback(self.student_score_final.copy(), list(student_scores.keys()))
-
-        for _, (key, value) in enumerate(selected_dict_uncorrected.items()):
-            try:
-                value_ = value.copy()
-                value_.append(
-                    {
-                        "role": "assistant",
-                        "content": str({key: student_scores[key]}),
-                    }
-                )
-                self.student_answers_prompt_corrected[key] = value_
-            except Exception as e:
-                logging.error(f"发生错误: {str(e)}")
         
 
 

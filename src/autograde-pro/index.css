@@ -1,0 +1,133 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  --bg: #F6F8FB;
+  --surface: #FFFFFF;
+  --surface-alt: #EEF3F8;
+  --border: #E2E8F0;
+  --ink: #0F172A;
+  --muted: #475569;
+  --primary: #1E40AF;
+  --secondary: #3B82F6;
+  --accent: #F59E0B;
+  --success: #16A34A;
+  --danger: #DC2626;
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+.bg-grid-static {
+  background-size: 48px 48px;
+  background-image: linear-gradient(to right, rgba(15, 23, 42, 0.04) 1px, transparent 1px),
+                    linear-gradient(to bottom, rgba(15, 23, 42, 0.04) 1px, transparent 1px);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.2);
+  border-radius: 999px;
+}
+
+.gb-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.dv-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.10);
+}
+
+.gb-input,
+.dv-input {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  transition: border-color 0.2s, box-shadow 0.2s, background-color 0.2s;
+}
+
+input[type="password"] {
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.gb-input:focus,
+.dv-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(30, 64, 175, 0.15);
+  outline: none;
+}
+
+.focus-ring:focus-visible {
+  outline: 2px solid rgba(30, 64, 175, 0.35);
+  outline-offset: 2px;
+}
+
+.anim-fade-up {
+  animation: fade-up 600ms ease both;
+}
+
+.anim-fade-up.delay-1 {
+  animation-delay: 120ms;
+}
+
+.anim-fade-up.delay-2 {
+  animation-delay: 240ms;
+}
+
+.anim-fade-up.delay-3 {
+  animation-delay: 360ms;
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes slow-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+
+  50% {
+    transform: translateY(-10px);
+  }
+}
+
+.anim-float {
+  animation: slow-float 12s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-fade-up,
+  .anim-float {
+    animation: none;
+  }
+}

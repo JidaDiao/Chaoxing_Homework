@@ -1,0 +1,686 @@
+openapi: 3.0.3
+info:
+  title: Chaoxing Web Panel API
+  version: 1.0.0
+servers:
+  - url: /
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    TokenResponse:
+      type: object
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+      required: [access_token, token_type]
+    ConfigItem:
+      type: object
+      properties:
+        key:
+          type: string
+        value:
+          nullable: true
+        type:
+          type: string
+        group:
+          type: string
+        description:
+          type: string
+      required: [key, value, type, group]
+    ConfigGroupMap:
+      type: object
+      additionalProperties:
+        type: array
+        items:
+          $ref: '#/components/schemas/ConfigItem'
+    ConfigUpdate:
+      type: object
+      properties:
+        key:
+          type: string
+        value:
+          nullable: true
+      required: [key, value]
+    Task:
+      type: object
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum: [crawl, grade]
+        status:
+          type: string
+          enum: [pending, running, success, failed, canceled]
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+          nullable: true
+        error_message:
+          type: string
+          nullable: true
+        result_path:
+          type: string
+          nullable: true
+      required: [id, type, status, start_time]
+    TaskCreate:
+      type: object
+      properties:
+        type:
+          type: string
+          enum: [crawl, grade]
+      required: [type]
+    SessionStatus:
+      type: object
+      properties:
+        status:
+          type: string
+        message:
+          type: string
+      required: [status]
+    Course:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+      required: [id, name]
+    Class:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+      required: [id, name]
+    Assignment:
+      type: object
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+      required: [id, title]
+    CrawlJob:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+      required: [id, status]
+    CrawlJobProgress:
+      type: object
+      properties:
+        job_id:
+          type: string
+        total:
+          type: integer
+        completed:
+          type: integer
+        failed:
+          type: integer
+        running:
+          type: integer
+        pending:
+          type: integer
+        percent:
+          type: number
+      required: [job_id, total, completed, failed, running, pending, percent]
+    ResultSummary:
+      type: object
+      properties:
+        id:
+          type: string
+        task_id:
+          type: string
+        total_count:
+          type: integer
+        success_count:
+          type: integer
+        failure_count:
+          type: integer
+        average_score:
+          type: number
+          nullable: true
+      required: [id, task_id, total_count, success_count, failure_count]
+    ResultItem:
+      type: object
+      properties:
+        id:
+          type: string
+        task_id:
+          type: string
+        status:
+          type: string
+        score:
+          type: number
+          nullable: true
+        detail:
+          type: string
+          nullable: true
+      required: [id, task_id, status]
+
+paths:
+  /:
+    get:
+      summary: Login page
+      responses:
+        '200':
+          description: HTML login page
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /dashboard:
+    get:
+      summary: Dashboard page
+      responses:
+        '200':
+          description: HTML dashboard page
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /tasks/{task_id}:
+    get:
+      summary: Task detail page
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HTML task detail page
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /token:
+    post:
+      summary: Admin login
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+              required: [username, password]
+      responses:
+        '200':
+          description: Token response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+
+  /configs:
+    get:
+      summary: Get grouped configs
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Grouped config map
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigGroupMap'
+    put:
+      summary: Update configs
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/ConfigUpdate'
+      responses:
+        '200':
+          description: Updated configs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ConfigItem'
+
+  /tasks:
+    get:
+      summary: List tasks
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Task list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Task'
+    post:
+      summary: Create task
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskCreate'
+      responses:
+        '202':
+          description: Task accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '409':
+          description: Task already running
+
+  /tasks/{task_id}/cancel:
+    post:
+      summary: Cancel task
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Task canceled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+
+  /tasks/{task_id}/retry:
+    post:
+      summary: Retry task
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Task retried
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+
+  /tasks/{task_id}/resume:
+    post:
+      summary: Resume task
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Task resumed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+
+  /tasks/{task_id}/logs:
+    get:
+      summary: Stream task logs (SSE)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Log stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+    delete:
+      summary: Clear task logs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Logs cleared
+
+  /tasks/{task_id}/logs/download:
+    get:
+      summary: Download task logs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Log file
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /tasks/{task_id}/results:
+    get:
+      summary: Get task results
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Result summary and items
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  summary:
+                    $ref: '#/components/schemas/ResultSummary'
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ResultItem'
+
+  /tasks/{task_id}/results/download:
+    get:
+      summary: Download task results
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Results archive
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+
+  /chaoxing/session/password:
+    post:
+      summary: Login with username/password
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+              required: [username, password]
+      responses:
+        '200':
+          description: Session status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionStatus'
+
+  /chaoxing/session/qr:
+    get:
+      summary: Get QR image
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: QR image (base64 or image bytes)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  image_base64:
+                    type: string
+
+  /chaoxing/session/qr/confirm:
+    post:
+      summary: Confirm QR login
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Session status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionStatus'
+
+  /chaoxing/session:
+    delete:
+      summary: Logout and clear session
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Session cleared
+
+  /courses:
+    get:
+      summary: List courses
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Course list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Course'
+
+  /courses/{course_id}/classes:
+    get:
+      summary: List classes in course
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: course_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Class list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Class'
+
+  /classes/{class_id}/assignments:
+    get:
+      summary: List assignments in class
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Assignment list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Assignment'
+
+  /crawl/jobs:
+    get:
+      summary: List crawl jobs
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Crawl job list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CrawlJob'
+    post:
+      summary: Create crawl job
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                course_ids:
+                  type: array
+                  items:
+                    type: string
+                assignment_ids:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '202':
+          description: Crawl job accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CrawlJob'
+
+  /crawl/jobs/{job_id}:
+    get:
+      summary: Get crawl job
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Crawl job detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CrawlJob'
+
+  /crawl/jobs/{job_id}/items:
+    get:
+      summary: Get crawl job items
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Crawl job items
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    status:
+                      type: string
+                    message:
+                      type: string
+  /crawl/jobs/{job_id}/progress:
+    get:
+      summary: Get crawl job progress
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Crawl job progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CrawlJobProgress'

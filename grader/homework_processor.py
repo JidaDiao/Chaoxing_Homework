@@ -2,6 +2,7 @@ import os
 import json
 import logging
 from typing import Dict, List, Any, Tuple, Optional
+from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 from .interface import IHomeworkProcessor, IMessageBuilder
@@ -46,9 +47,12 @@ class HomeworkProcessor(IHomeworkProcessor):
                 )
         return homework_dirs
 
-    @staticmethod
-    def process_student_answers(homework_data: Dict[str, Any],
-                                message_builder: IMessageBuilder) -> Dict[str, List[Dict[str, Any]]]:
+    def process_student_answers(
+        self,
+        homework_data: Dict[str, Any],
+        message_builder: IMessageBuilder,
+        base_dir: str = "",
+    ) -> Dict[str, List[Dict[str, Any]]]:
         """处理学生答案
 
         处理学生答案数据，使用MessageBuilder创建包含图片的消息列表。
@@ -63,8 +67,10 @@ class HomeworkProcessor(IHomeworkProcessor):
         student_answers_prompt = {}
 
         # 检查是否已存在处理好的答案文件
-        if os.path.exists("./student_answers_prompt.json"):
-            with open("./student_answers_prompt.json", "r", encoding="utf-8") as file:
+        target_dir = base_dir or os.getcwd()
+        answers_path = os.path.join(target_dir, "student_answers_prompt.json")
+        if os.path.exists(answers_path):
+            with open(answers_path, "r", encoding="utf-8") as file:
                 student_answers_prompt = json.load(file)
             logging.info("已加载现有的学生答案数据")
             return student_answers_prompt
@@ -73,13 +79,17 @@ class HomeworkProcessor(IHomeworkProcessor):
         dict_lock = Lock()
 
         # 并行处理学生答案
-        with ThreadPoolExecutor(max_workers=5) as executor:
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             futures_to_names = {}
             
             # 提交所有任务
             for student_name in homework_data["学生回答"].keys():
+                ctx = copy_context()
                 future = executor.submit(
-                    message_builder.create_student_messages_with_images, homework_data, student_name
+                    ctx.run,
+                    message_builder.create_student_messages_with_images,
+                    homework_data,
+                    student_name,
                 )
                 futures_to_names[future] = student_name
             
@@ -95,7 +105,7 @@ class HomeworkProcessor(IHomeworkProcessor):
                     logging.error(f"处理学生 {student_name} 的答案时出错: {exc}")
 
         # 保存处理结果
-        with open("student_answers_prompt.json", "w", encoding="utf-8") as json_file:
+        with open(answers_path, "w", encoding="utf-8") as json_file:
             json.dump(
                 student_answers_prompt,
                 json_file,
@@ -107,7 +117,16 @@ class HomeworkProcessor(IHomeworkProcessor):
         logging.info("已完成所有学生答案的处理")
         return student_answers_prompt
 
-    def process_existing_scores(self, student_answers_prompt_uncorrected: Dict[str, List[Dict[str, Any]]]) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, List[Dict[str, Any]]], Dict[str, Any], Optional[str]]:
+    def process_existing_scores(
+        self,
+        student_answers_prompt_uncorrected: Dict[str, List[Dict[str, Any]]],
+        base_dir: str = "",
+    ) -> Tuple[
+        Dict[str, List[Dict[str, Any]]],
+        Dict[str, List[Dict[str, Any]]],
+        Dict[str, Any],
+        Optional[str],
+    ]:
         """处理已存在的分数
 
         如果存在原始分数文件，则处理已批改和未批改的答案。
@@ -126,9 +145,11 @@ class HomeworkProcessor(IHomeworkProcessor):
         student_score_final = {}
         grading_standard = None
 
-        if os.path.exists("original_student_score.json"):
+        target_dir = base_dir or os.getcwd()
+        score_path = os.path.join(target_dir, "original_student_score.json")
+        if os.path.exists(score_path):
             # 加载已存在的分数
-            with open("original_student_score.json", "r", encoding="utf-8") as file:
+            with open(score_path, "r", encoding="utf-8") as file:
                 student_score_final = json.load(file)
 
             # 如果所有学生都已评分，则不需要继续处理
@@ -158,8 +179,9 @@ class HomeworkProcessor(IHomeworkProcessor):
             }
 
             # 加载评分标准
-            if os.path.exists("./评分标准.md"):
-                with open("./评分标准.md", "r", encoding="utf-8") as f:
+            grading_path = os.path.join(target_dir, "评分标准.md")
+            if os.path.exists(grading_path):
+                with open(grading_path, "r", encoding="utf-8") as f:
                     grading_standard = f.read()
 
             logging.info(

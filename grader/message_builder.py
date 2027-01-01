@@ -6,6 +6,39 @@ from .interface import IMessageBuilder
 from utils import download_image
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+PREPARE_OUTPUT_CONSTRAINTS = """### 输出格式：          
+请**严格按照**以下JSON格式输出评分结果：
+
+{
+        "student_scores": {
+                "张三": {
+                        "score": 83,
+                        "scoring_criteria": "<根据题目的参考答案和生成的评分标准给出打分依据>"
+                },
+                "李四": {
+                        "score": 64,
+                        "scoring_criteria": "<根据题目的参考答案和生成的评分标准给出打分依据>"
+                },
+                ...
+        },
+        "grading_standard": "<生成的评分标准>"  
+}
+
+**确保**所有学生的姓名和分数以及对应的打分依据都存在！"""
+
+FEW_SHOT_OUTPUT_CONSTRAINTS = """### 输出格式：          
+请**严格按照**以下JSON格式输出评分结果：
+
+{
+        "student_scores": {
+                "张三": {
+                        "score": 83,
+                        "scoring_criteria": "<根据题目的参考答案和生成的评分标准给出打分依据>"
+                }
+        }
+}           
+
+**确保**学生的姓名作为键分数以及对应的打分依据都存在！"""
 
 class MessageBuilder(IMessageBuilder):
     """消息构建器类，负责构建发送给OpenAI的消息格式
@@ -249,6 +282,19 @@ class MessageBuilder(IMessageBuilder):
 
         return final_content_parts
 
+    @staticmethod
+    def _build_question_stem_text(homework_data: Dict[str, Any]) -> str:
+        """构建题干文本用于提示词占位"""
+        parts: List[str] = []
+        for question_num, (key, value) in enumerate(homework_data.get("题目", {}).items(), start=1):
+            stem_value = value.get("题干", {}).get("text", "")
+            stem_text = "".join(stem_value) if isinstance(stem_value, list) else str(stem_value)
+            correct = value.get("正确答案", "")
+            parts.append(
+                f"题目{question_num}：{key}\n题干：{stem_text}\n正确答案：{correct}"
+            )
+        return "\n\n".join(parts)
+
     def gen_prepare_system_prompt(self, homework_data: Dict[str, Any], number: int) -> List[Dict[str, Any]]:
         """生成系统提示信息
 
@@ -265,14 +311,16 @@ class MessageBuilder(IMessageBuilder):
         final_content_parts = self._build_question_stem(
             homework_data)
 
+        question_stem_text = self._build_question_stem_text(homework_data)
         system_prompt = self.prepare_system_prompt.format(
-            number=str(number),
-            number_=str(number-1)
+            question_stem=question_stem_text,
         )
+        system_prompt = f"{system_prompt}\n\n{PREPARE_OUTPUT_CONSTRAINTS}"
         text_content_list = [{"type": "text", "text": system_prompt}]
-        messages = [{"role": "system", "content": text_content_list},
-                    {"role": "user", "content": final_content_parts},
-                    {"role": "assistant", "content": '好，我已经了解题目及其参考答案和参考截图，接下来请提供学生的作答。'}]
+        messages = [
+            {"role": "system", "content": text_content_list},
+            {"role": "user", "content": final_content_parts},
+        ]
         return messages
 
     def gen_few_shot_learning_system_prompt(self, homework_data: Dict[str, Any], grading_standard: str) -> List[Dict[str, Any]]:
@@ -291,11 +339,15 @@ class MessageBuilder(IMessageBuilder):
         final_content_parts = self._build_question_stem(
             homework_data)
 
+        question_stem_text = self._build_question_stem_text(homework_data)
         system_prompt = self.few_shot_learning_system_prompt.format(
-            grading_standard=grading_standard
+            question_stem=question_stem_text,
+            grading_standard=grading_standard,
         )
+        system_prompt = f"{system_prompt}\n\n{FEW_SHOT_OUTPUT_CONSTRAINTS}"
         text_content_list = [{"type": "text", "text": system_prompt}]
-        messages = [{"role": "system", "content": text_content_list},
-                    {"role": "user", "content": final_content_parts},
-                    {"role": "assistant", "content": '好，我已经了解题目及其参考答案和参考截图，接下来请提供学生的作答。'}]
+        messages = [
+            {"role": "system", "content": text_content_list},
+            {"role": "user", "content": final_content_parts},
+        ]
         return messages

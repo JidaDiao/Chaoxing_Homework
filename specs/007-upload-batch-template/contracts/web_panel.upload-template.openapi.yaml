@@ -1,0 +1,100 @@
+openapi: 3.0.3
+info:
+  title: Chaoxing Web Panel Upload Template API
+  version: 1.0.0
+servers:
+  - url: /
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    Assignment:
+      type: object
+      properties:
+        id:
+          type: string
+        class_id:
+          type: string
+        title:
+          type: string
+        status:
+          type: string
+        due_at:
+          type: string
+          format: date-time
+          nullable: true
+        review_url:
+          type: string
+          nullable: true
+        pending_count:
+          type: integer
+          nullable: true
+        upload_status:
+          type: string
+          enum: [未上传, 已上传, 上传失败]
+        uploaded_at:
+          type: string
+          format: date-time
+          nullable: true
+      required: [id, class_id, title, status]
+    UploadTriggerResponse:
+      type: object
+      properties:
+        assignment_id:
+          type: string
+        task_id:
+          type: string
+        status:
+          type: string
+          description: 任务状态（pending/running/success/failed）
+      required: [assignment_id, task_id, status]
+
+paths:
+  /assignments/{assignment_id}:
+    get:
+      summary: 获取作业详情（含上传状态）
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: assignment_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        200:
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: #/components/schemas/Assignment
+        404:
+          description: 作业不存在
+
+  /assignments/{assignment_id}/upload-template:
+    post:
+      summary: 触发批量模板上传
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: assignment_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        202:
+          description: 上传任务已创建
+          content:
+            application/json:
+              schema:
+                $ref: #/components/schemas/UploadTriggerResponse
+        400:
+          description: 作业未批改或模板不存在
+        403:
+          description: 权限不足（仅管理员）
+        404:
+          description: 作业不存在

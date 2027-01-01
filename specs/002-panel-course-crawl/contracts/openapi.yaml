@@ -1,0 +1,296 @@
+openapi: 3.0.3
+info:
+  title: Panel Course Crawl API
+  version: "1.0.0"
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /chaoxing/session/password:
+    post:
+      summary: Login with username/password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordLoginRequest"
+      responses:
+        "200":
+          description: Session established
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionStatus"
+  /chaoxing/session/qr:
+    get:
+      summary: Get QR code image and session key
+      responses:
+        "200":
+          description: QR code payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QRCodePayload"
+  /chaoxing/session/qr/confirm:
+    post:
+      summary: Confirm QR login status
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QRConfirmRequest"
+      responses:
+        "200":
+          description: Session established or pending
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionStatus"
+  /chaoxing/session:
+    delete:
+      summary: Logout and clear session
+      responses:
+        "204":
+          description: Session cleared
+  /courses:
+    get:
+      summary: List courses
+      responses:
+        "200":
+          description: Course list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Course"
+  /courses/{course_id}/classes:
+    get:
+      summary: List classes for a course
+      parameters:
+        - name: course_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Class list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Class"
+  /classes/{class_id}/assignments:
+    get:
+      summary: List assignments for a class
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Assignment list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Assignment"
+  /crawl/jobs:
+    get:
+      summary: List crawl jobs
+      responses:
+        "200":
+          description: Job list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CrawlJob"
+    post:
+      summary: Create crawl job
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CrawlJobCreate"
+      responses:
+        "201":
+          description: Job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CrawlJob"
+  /crawl/jobs/{job_id}:
+    get:
+      summary: Get job detail
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Job detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CrawlJob"
+  /crawl/jobs/{job_id}/items:
+    get:
+      summary: List job items
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Job items
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CrawlJobItem"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    PasswordLoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+    QRCodePayload:
+      type: object
+      required: [qr_id, image_base64]
+      properties:
+        qr_id:
+          type: string
+        image_base64:
+          type: string
+          description: PNG or JPEG as base64 string
+    QRConfirmRequest:
+      type: object
+      required: [qr_id]
+      properties:
+        qr_id:
+          type: string
+    SessionStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [pending, active, expired]
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+    Course:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+    Class:
+      type: object
+      required: [id, course_id, name]
+      properties:
+        id:
+          type: string
+        course_id:
+          type: string
+        name:
+          type: string
+    Assignment:
+      type: object
+      required: [id, class_id, title, status]
+      properties:
+        id:
+          type: string
+        class_id:
+          type: string
+        title:
+          type: string
+        status:
+          type: string
+          enum: [open, closed, unknown]
+        due_at:
+          type: string
+          format: date-time
+          nullable: true
+    CrawlJobCreate:
+      type: object
+      required: [selection]
+      properties:
+        selection:
+          $ref: "#/components/schemas/Selection"
+    CrawlJob:
+      type: object
+      required: [id, status, start_time]
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum: [pending, running, success, failed]
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+          nullable: true
+        error_message:
+          type: string
+          nullable: true
+    CrawlJobItem:
+      type: object
+      required: [id, job_id, assignment_id, status, attempt_count]
+      properties:
+        id:
+          type: string
+        job_id:
+          type: string
+        assignment_id:
+          type: string
+        status:
+          type: string
+          enum: [pending, running, success, failed]
+        attempt_count:
+          type: integer
+    Selection:
+      type: object
+      properties:
+        course_ids:
+          type: array
+          items:
+            type: string
+        class_ids:
+          type: array
+          items:
+            type: string
+        assignment_ids:
+          type: array
+          items:
+            type: string

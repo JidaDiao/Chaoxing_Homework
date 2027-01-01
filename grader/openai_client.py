@@ -29,7 +29,16 @@ class OpenAIClient(IOpenAIClient):
         """
         self.client = OpenAI(api_key=api_key, base_url=base_url)
 
-    def create_completion(self, model: str, messages: List[Dict[str, Any]]) -> Any:
+    def create_completion(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        top_p: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+    ) -> Any:
         """创建聊天完成请求
 
         Args:
@@ -43,6 +52,11 @@ class OpenAIClient(IOpenAIClient):
             response = self.client.chat.completions.create(
                 model=model,
                 messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                top_p=top_p,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
             )
             return response
         except Exception as e:

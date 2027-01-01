@@ -19,7 +19,7 @@ class FileManager(IFileManager):
     """
     
     @staticmethod
-    def save_grades(scores_to_save: Dict[str, float]) -> Dict[str, float]:
+    def save_grades(scores_to_save: Dict[str, float], base_dir: str = "") -> Dict[str, float]:
         """将成绩保存到Excel文件
         
         将归一化后的成绩保存到当前工作路径下唯一的Excel文件中（学习通导入模版）。
@@ -33,7 +33,12 @@ class FileManager(IFileManager):
         Raises:
             ValueError: 当Excel文件中未找到必要的列时抛出
         """
-        xls_file = glob.glob("*.xls")[0]
+        search_dir = base_dir or os.getcwd()
+        xls_files = glob.glob(os.path.join(search_dir, "*.xls"))
+        if not xls_files:
+            logging.error("未找到 Excel 模板文件")
+            raise ValueError("未找到 Excel 模板文件")
+        xls_file = xls_files[0]
         workbook = xlrd.open_workbook(xls_file, formatting_info=True)
         sheet = workbook.sheet_by_index(0)
 
@@ -123,7 +128,11 @@ class FileManager(IFileManager):
             raise
 
     @staticmethod
-    def save_score_results(scores: Dict[str, Any], file_path: str = "original_student_score.json") -> None:
+    def save_score_results(
+        scores: Dict[str, Any],
+        file_path: str = "original_student_score.json",
+        base_dir: str = "",
+    ) -> None:
         """保存评分结果，保持兼容的字段结构"""
         normalized_scores: Dict[str, Dict[str, Any]] = {}
         for name, value in scores.items():
@@ -133,15 +142,25 @@ class FileManager(IFileManager):
             else:
                 score = value
                 criteria = ""
+            if isinstance(score, bool):
+                score = 0
+            else:
+                try:
+                    score = int(score)
+                except (TypeError, ValueError):
+                    score = 0
             normalized_scores[name] = {
                 "score": score,
-                "scoring_criteria": criteria,
+                "scoring_criteria": str(criteria or ""),
             }
 
-        FileManager.save_json_file(normalized_scores, file_path)
+        target_path = file_path
+        if base_dir and not os.path.isabs(file_path):
+            target_path = os.path.join(base_dir, file_path)
+        FileManager.save_json_file(normalized_scores, target_path)
     
     @staticmethod
-    def read_grading_standard(file_path: str = "./评分标准.md") -> str:
+    def read_grading_standard(file_path: str = "./评分标准.md", base_dir: str = "") -> str:
         """读取评分标准文件
         
         从指定路径读取评分标准文件内容。
@@ -155,15 +174,22 @@ class FileManager(IFileManager):
         Raises:
             FileNotFoundError: 当文件不存在时抛出
         """
-        if not os.path.exists(file_path):
+        target_path = file_path
+        if base_dir and not os.path.isabs(file_path):
+            target_path = os.path.join(base_dir, file_path)
+        if not os.path.exists(target_path):
             raise FileNotFoundError(f"评分标准文件不存在: {file_path}")
             
-        with open(file_path, "r", encoding="utf-8") as f:
+        with open(target_path, "r", encoding="utf-8") as f:
             grading_standard = f.read()
         return grading_standard
     
     @staticmethod
-    def save_grading_standard(grading_standard: str, file_path: str = "评分标准.md") -> None:
+    def save_grading_standard(
+        grading_standard: str,
+        file_path: str = "评分标准.md",
+        base_dir: str = "",
+    ) -> None:
         """保存评分标准到文件
         
         将评分标准内容保存到指定路径。
@@ -172,6 +198,9 @@ class FileManager(IFileManager):
             grading_standard: 评分标准内容
             file_path: 保存路径，默认为"评分标准.md"
         """
-        with open(file_path, "w", encoding="utf-8") as f:
+        target_path = file_path
+        if base_dir and not os.path.isabs(file_path):
+            target_path = os.path.join(base_dir, file_path)
+        with open(target_path, "w", encoding="utf-8") as f:
             f.write(grading_standard)
-        logging.info(f"评分标准已保存: {file_path}") 
+        logging.info(f"评分标准已保存: {target_path}") 

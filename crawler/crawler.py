@@ -275,7 +275,12 @@ class ChaoxingCrawler:
         save_path = Path(task["save_path"])
         try:
             async with self.browser_manager.new_context() as context:
-                processor = HomeworkProcessor(context, max_concurrent=max_workers)
+                request_timeout = float(getattr(self.config, "request_timeout", 10) or 10)
+                processor = HomeworkProcessor(
+                    context,
+                    max_concurrent=max_workers,
+                    request_timeout=request_timeout,
+                )
                 student_data = await processor.get_all_students_data(task["作业批阅链接"])
                 if not student_data:
                     logging.warning("No student data for homework")

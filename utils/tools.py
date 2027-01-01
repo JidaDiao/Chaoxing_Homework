@@ -63,6 +63,35 @@ def import_json_file(file_path):
         return None
 
 
+def _get_image_resize_bounds() -> tuple[int, int]:
+    short_min = None
+    long_max = None
+    try:
+        from web_panel.config_provider import config_provider
+
+        short_min = config_provider.get("image_short_edge_min", None)
+        long_max = config_provider.get("image_long_edge_max", None)
+    except Exception:
+        short_min = None
+        long_max = None
+
+    if short_min is None:
+        short_min = os.getenv("IMAGE_SHORT_EDGE_MIN", "256")
+    if long_max is None:
+        long_max = os.getenv("IMAGE_LONG_EDGE_MAX", "1024")
+
+    try:
+        short_min_value = max(0, int(short_min))
+    except (TypeError, ValueError):
+        short_min_value = 256
+    try:
+        long_max_value = max(0, int(long_max))
+    except (TypeError, ValueError):
+        long_max_value = 1024
+
+    return short_min_value, long_max_value
+
+
 def download_image(url_or_base64):
     """
     下载图片或处理Base64格式图片，并压缩以减少字符串长度。
@@ -95,28 +124,24 @@ def download_image(url_or_base64):
         if image.mode in ("RGBA", "P"):
             image = image.convert("RGB")
 
-        # 根据长短边比例调整图片大小
         width, height = image.size
-        aspect_ratio = max(width, height) / min(width, height)
+        short_edge = min(width, height)
+        long_edge = max(width, height)
+        short_min, long_max = _get_image_resize_bounds()
 
-        if aspect_ratio > 0.5:
-            # 将短边固定为256，长边按比例缩放
-            if width < height:
-                new_width = 256
-                new_height = int(height * (new_width / width))
+        if short_min > 0 and long_max > 0:
+            if short_edge < short_min:
+                pass
+            elif long_edge <= long_max:
+                pass
             else:
-                new_height = 256
-                new_width = int(width * (new_height / height))
-        else:
-            # 将长边固定为512，短边按比例缩放
-            if width > height:
-                new_width = 512
-                new_height = int(height * (new_width / width))
-            else:
-                new_height = 512
-                new_width = int(width * (new_height / height))
-
-        image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+                scale_short = short_min / short_edge
+                scale_long = long_max / long_edge
+                scale = max(scale_short, scale_long)
+                if scale < 1:
+                    new_width = max(1, int(round(width * scale)))
+                    new_height = max(1, int(round(height * scale)))
+                    image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
         # 压缩图片并转换为 Base64 格式
         buffered = BytesIO()

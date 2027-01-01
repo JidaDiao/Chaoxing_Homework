@@ -85,6 +85,33 @@ class LLMClient:
         logging.info("Context created with response_id=%s", result.response_id)
         return result.response_id
 
+    def create_response_with_context(
+        self,
+        input_content: Union[str, Sequence[Dict[str, Any]]],
+        model: Optional[str],
+        context_mode: str,
+        context_response_id: Optional[str],
+        last_response_id: Optional[str],
+        instructions: Optional[str],
+        temperature: float,
+        max_tokens: int,
+    ) -> ResponseResult:
+        """按上下文模式创建响应。"""
+        previous_response_id = None
+        if context_mode == "chain" and last_response_id:
+            previous_response_id = last_response_id
+        elif context_mode != "stateless" and context_response_id:
+            previous_response_id = context_response_id
+
+        return self.create_response(
+            input_content=input_content,
+            model=model,
+            previous_response_id=previous_response_id,
+            instructions=instructions,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
     def _normalize_input(
         self, input_content: Union[str, Sequence[Dict[str, Any]]]
     ) -> Union[str, List[Dict[str, Any]]]:

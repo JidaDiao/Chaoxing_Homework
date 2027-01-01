@@ -13,6 +13,7 @@ class CrawlerClient:
         self.page = page
         self._captured_urls: Dict[str, str] = {}
         self._captured_responses: Dict[str, Response] = {}
+        self._captured_request_urls: Dict[str, str] = {}
 
     async def setup_response_capture(self, patterns: List[str]) -> None:
         """Attach a response listener to capture URLs matching patterns."""
@@ -25,9 +26,23 @@ class CrawlerClient:
 
         self.page.on("response", on_response)
 
+    async def setup_request_capture(self, patterns: List[str]) -> None:
+        """Attach a request listener to capture URLs matching patterns."""
+        def on_request(request) -> None:
+            for pattern in patterns:
+                if pattern in request.url:
+                    self._captured_request_urls[pattern] = request.url
+                    logging.debug("Captured request %s -> %s", pattern, request.url)
+
+        self.page.on("request", on_request)
+
     def get_captured_url(self, pattern: str) -> Optional[str]:
         """Return the captured URL for a given pattern."""
         return self._captured_urls.get(pattern)
+
+    def get_captured_request_url(self, pattern: str) -> Optional[str]:
+        """Return the captured request URL for a given pattern."""
+        return self._captured_request_urls.get(pattern)
 
     async def get_captured_json(self, pattern: str) -> Optional[Dict]:
         """Return captured response JSON for a given pattern."""
@@ -43,6 +58,7 @@ class CrawlerClient:
         """Clear captured URLs and responses."""
         self._captured_urls.clear()
         self._captured_responses.clear()
+        self._captured_request_urls.clear()
 
     async def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> None:
         """Navigate to a URL with the specified load state."""
@@ -52,15 +68,21 @@ class CrawlerClient:
         """Wait for the page to reach domcontentloaded."""
         await self.page.wait_for_load_state("domcontentloaded", timeout=timeout)
 
-    async def fetch_html(self, url: str) -> str:
+    async def fetch_html(self, url: str, timeout_ms: Optional[int] = None) -> str:
         """Fetch HTML content via Playwright's request API."""
-        response = await self.page.request.get(url)
+        if timeout_ms is not None:
+            response = await self.page.request.get(url, timeout=timeout_ms)
+        else:
+            response = await self.page.request.get(url)
         return await response.text()
 
-    async def fetch_json(self, url: str) -> Optional[Dict]:
+    async def fetch_json(self, url: str, timeout_ms: Optional[int] = None) -> Optional[Dict]:
         """Fetch JSON content via Playwright's request API."""
         try:
-            response = await self.page.request.get(url)
+            if timeout_ms is not None:
+                response = await self.page.request.get(url, timeout=timeout_ms)
+            else:
+                response = await self.page.request.get(url)
             if response.ok:
                 return await response.json()
         except Exception as exc:

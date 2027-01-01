@@ -1,0 +1,93 @@
+openapi: 3.0.3
+info:
+  title: Scoring Workflow (Logical Contract)
+  version: 0.1.0
+paths:
+  /grading/context:
+    post:
+      summary: Initialize grading session context
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [homework_id, question_payload]
+              properties:
+                homework_id:
+                  type: string
+                question_payload:
+                  type: object
+      responses:
+        '200':
+          description: Context initialized
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session_id]
+                properties:
+                  session_id:
+                    type: string
+  /grading/standard:
+    post:
+      summary: Generate grading standard for a session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, sample_answers]
+              properties:
+                session_id:
+                  type: string
+                sample_answers:
+                  type: array
+                  minItems: 5
+                  maxItems: 8
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: Grading standard generated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grading_standard, sample_scores]
+                properties:
+                  grading_standard:
+                    type: string
+                  sample_scores:
+                    type: object
+  /grading/batch:
+    post:
+      summary: Batch score students within a session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, students]
+              properties:
+                session_id:
+                  type: string
+                students:
+                  type: array
+                  minItems: 3
+                  maxItems: 5
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: Batch scores
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scores]
+                properties:
+                  scores:
+                    type: object
