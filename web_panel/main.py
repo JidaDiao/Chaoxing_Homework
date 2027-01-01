@@ -1,28 +1,23 @@
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 import glob
 import os
-from . import models, database, crud, schemas, dependencies
-from .routers import auth, config, tasks, course_crawl, autograde, data_admin
-from .database import engine
-from .services import config_loader
+from dotenv import load_dotenv
+from utils import set_image_config_resolver
 from sqlalchemy import inspect, text
 import hashlib
 import json
 from datetime import datetime, timezone
 
-# Create tables
-models.Base.metadata.create_all(bind=engine)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     startup_event()
     yield
-
-
-app = FastAPI(title="Chaoxing Homework Control Panel", lifespan=lifespan)
 
 
 class AutogradeStaticFiles(StaticFiles):
@@ -50,22 +45,50 @@ class AutogradeStaticFiles(StaticFiles):
 STATIC_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "static"))
 AUTOGRADE_INDEX = os.path.join(STATIC_ROOT, "autograde-pro", "index.html")
 AUTOGRADE_ASSETS = os.path.join(STATIC_ROOT, "autograde-pro", "assets")
-app.mount(
-    "/static",
-    AutogradeStaticFiles(directory=STATIC_ROOT, autograde_assets_dir=AUTOGRADE_ASSETS),
-    name="static",
-)
 
-# Include routers
-app.include_router(auth.router)
-app.include_router(config.router) 
-app.include_router(tasks.router)
-app.include_router(course_crawl.router)
-app.include_router(autograde.router)
-app.include_router(data_admin.router)
-# app.include_router(views.router) # Future
+
+def create_app():
+    # Database and signing keys are configured on first import.
+    if os.getenv("FASTAPI_TESTING") != "1":
+        load_dotenv(override=False)
+
+    from . import dependencies, models
+    from .config_provider import get_config
+    from .database import engine
+    from .routers import auth, config, tasks, course_crawl, autograde, data_admin, dashboard, scores, storage
+
+    set_image_config_resolver(get_config)
+    models.Base.metadata.create_all(bind=engine)
+    app = FastAPI(title="Chaoxing Homework Control Panel", lifespan=lifespan)
+    app.mount(
+        "/static",
+        AutogradeStaticFiles(directory=STATIC_ROOT, autograde_assets_dir=AUTOGRADE_ASSETS),
+        name="static",
+    )
+    for module in (auth, config, tasks, course_crawl, autograde, data_admin, dashboard, scores, storage):
+        app.include_router(module.router)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        if request.scope.get("endpoint") is scores.update_scores:
+            # Echoing a NaN/Infinity input makes Starlette fail to encode the 422.
+            errors = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+            return JSONResponse({"detail": errors}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
+
+    @app.get("/")
+    @app.get("/dashboard", dependencies=[Depends(dependencies.get_current_user)])
+    async def dashboard_page(request: Request):
+        return FileResponse(AUTOGRADE_INDEX, media_type="text/html")
+
+    return app
+
 
 def startup_event():
+    from . import models, database, crud, schemas
+    from .services import config_loader
+
+    engine = database.engine
     db = database.SessionLocal()
     try:
         message = "服务重启导致任务中断"
@@ -128,10 +151,5 @@ def startup_event():
     finally:
         db.close()
 
-@app.get("/")
-async def root(request: Request):
-    return FileResponse(AUTOGRADE_INDEX, media_type="text/html")
 
-@app.get("/dashboard", dependencies=[Depends(dependencies.get_current_user)])
-async def dashboard(request: Request):
-    return FileResponse(AUTOGRADE_INDEX, media_type="text/html")
+app = create_app()

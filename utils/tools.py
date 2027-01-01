@@ -9,7 +9,7 @@ import os
 import shutil
 import re
 import logging
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Callable
 
 def my_lisdir(dir_path):
     dirlist = os.listdir(dir_path)
@@ -63,17 +63,24 @@ def import_json_file(file_path):
         return None
 
 
-def _get_image_resize_bounds() -> tuple[int, int]:
-    short_min = None
-    long_max = None
-    try:
-        from web_panel.config_provider import config_provider
+_config_resolver = None
 
-        short_min = config_provider.get("image_short_edge_min", None)
-        long_max = config_provider.get("image_long_edge_max", None)
-    except Exception:
-        short_min = None
-        long_max = None
+
+def set_image_config_resolver(resolver: Optional[Callable]):
+    """Inject a synchronous provider for panel workers. Standalone CLI uses env."""
+    global _config_resolver
+    _config_resolver = resolver
+
+
+def _get_image_resize_bounds() -> tuple[int, int]:
+    short_min = long_max = None
+    if _config_resolver is not None:
+        try:
+            short_min = _config_resolver("image_short_edge_min", None)
+            long_max = _config_resolver("image_long_edge_max", None)
+        except Exception:
+            logging.warning("无法获取图片缩放配置，回退环境变量")
+            short_min = long_max = None
 
     if short_min is None:
         short_min = os.getenv("IMAGE_SHORT_EDGE_MIN", "256")

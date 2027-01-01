@@ -47,8 +47,33 @@ def grading_schema(names=None, *, standard=False, maximum=100):
     return {"name": "grading", "strict": True, "schema": obj(fields)}
 
 
+def _schema_rejected(exc):
+    status = getattr(exc, "status_code", None)
+    if status not in (None, 400, 422):
+        return False
+    message = f"{exc} {getattr(exc, 'body', '')}".lower()
+    if re.search(
+        r"""json[\s_-]*schema|response[\s_-]*format|structured[\s_-]*output|text[.\s]+format|['"]text['"]""",
+        message,
+    ):
+        return True
+    return status in (400, 422) and bool(
+        re.search(
+            r"extra[_ ](?:inputs?|fields?|forbidden)|(?:unknown|unrecognized|unexpected|unsupported) "
+            r"(?:parameter|argument|field|format|keyword)|schema (?:is )?not supported|不支持.{0,8}(?:格式|参数|结构化)",
+            message,
+        )
+    )
+
+
 def request_with_schema(create, params, schema, *, responses=False):
-    if not schema:
+    # Bound methods are recreated on access. Keep capability on the owning
+    # resource, or on the callable itself for functions and callable objects.
+    owner = getattr(create, "__self__", None)
+    if owner is None:
+        owner = create
+    flag = "_no_text_format" if responses else "_no_response_format"
+    if not schema or getattr(owner, flag, False) is True:
         return create(**params)
     if responses:
         extra = {"text": {"format": {"type": "json_schema", **schema}}}
@@ -57,17 +82,11 @@ def request_with_schema(create, params, schema, *, responses=False):
     try:
         return create(**params, **extra)
     except Exception as exc:
-        message = str(exc).lower()
-        if getattr(exc, "status_code", None) not in (None, 400, 422) or not any(
-            feature in message
-            for feature in (
-                "json_schema",
-                "response_format",
-                "structured output",
-                "text.format",
-                "'text'",
-                '"text"',
-            )
-        ):
+        if not _schema_rejected(exc):
             raise
-    return create(**params)
+    result = create(**params)
+    try:
+        setattr(owner, flag, True)
+    except (AttributeError, TypeError):
+        pass  # Some built-in callables cannot carry attributes.
+    return result

@@ -4,13 +4,7 @@ import pathlib
 import sys
 from typing import Optional
 
-PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    # 允许从 scripts/ 直接执行时保持顶层包导入路径可用
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from grader.homework_grader import HomeworkGrader
-from config.args import config
+from dotenv import load_dotenv
 
 
 def _env_int(name: str, default: int) -> int:
@@ -25,29 +19,21 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-config.api_key = os.getenv("API_KEY", "").strip()
-if not config.api_key:
-    raise ValueError("缺少 API_KEY，请在 .env 中配置后再运行 scripts/grader_test.py。")
-
-config.base_url = os.getenv("BASE_URL", config.base_url)
-config.prepare_model = os.getenv("PREPARE_MODEL", config.prepare_model)
-config.gen_model = os.getenv("GEN_MODEL", config.gen_model)
-config.number_prepare_max = _env_int("NUMBER_PREPARE_MAX", config.number_prepare_max)
-config.number_gen_max = _env_int("NUMBER_GEN_MAX", config.number_gen_max)
-
-
 def main():
-    """
-    主函数，用于测试重构后的作业批改系统
-    """
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from config import parse_config
+    from grader.homework_grader import HomeworkGrader
 
-    # 创建作业批改器实例，直接传入config对象
-    grader = HomeworkGrader(config=config)
-
-    # 运行作业批改流程
-    logging.info("开始运行作业批改流程...")
-    grader.run()
-    logging.info("作业批改流程完成")
+    logging.basicConfig(level=logging.INFO)
+    load_dotenv(override=False)
+    config = parse_config()
+    if not config.api_key.strip():
+        raise ValueError("缺少 API_KEY，请在 .env 中配置后再运行。")
+    config.prepare_model = os.getenv("PREPARE_MODEL", config.prepare_model)
+    config.gen_model = os.getenv("GEN_MODEL", config.gen_model)
+    config.number_prepare_max = _env_int("NUMBER_PREPARE_MAX", config.number_prepare_max)
+    config.number_gen_max = _env_int("NUMBER_GEN_MAX", config.number_gen_max)
+    HomeworkGrader(config=config).run()
 
 
 if __name__ == "__main__":

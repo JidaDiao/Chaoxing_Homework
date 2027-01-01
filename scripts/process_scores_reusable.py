@@ -1,11 +1,9 @@
 import json
-import glob
-import logging
 import xlrd
 from xlutils.copy import copy
 import os
 import sys
-from typing import Dict, Optional, Tuple
+from typing import Dict
 import argparse
 
 

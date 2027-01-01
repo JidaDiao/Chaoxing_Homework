@@ -50,28 +50,6 @@ class IOpenAIClient(ABC):
         pass
 
 
-class ILLMBackend(ABC):
-    """统一 LLM 后端接口，支持准备阶段与评分阶段"""
-
-    @abstractmethod
-    def create_prepare_result(
-        self,
-        samples: Dict[str, List[Dict[str, Any]]],
-        context: Optional[Any] = None,
-    ) -> Dict[str, Any]:
-        """生成评分标准与样本评分结果"""
-        pass
-
-    @abstractmethod
-    def create_grade_result(
-        self,
-        answers: Dict[str, List[Dict[str, Any]]],
-        context: Optional[Any] = None,
-    ) -> Dict[str, Any]:
-        """生成批量评分结果"""
-        pass
-
-
 class IMessageBuilder(ABC):
     """消息构建器接口，负责构建发送给OpenAI的消息格式"""
     
@@ -178,40 +156,6 @@ class IScoreProcessor(ABC):
         Returns:
             归一化处理后的成绩字典
         """
-        pass
-
-
-class IScoreSessionProcessor(ABC):
-    """Score processor interface for session-based grading."""
-
-    @abstractmethod
-    def initialize_context(self, homework_data: Dict[str, Any], homework_id: str) -> Any:
-        """Initialize grading context for a homework session."""
-        pass
-
-    @abstractmethod
-    def attach_grading_standard(self, grading_standard: str) -> str:
-        """Attach an existing grading standard to the session."""
-        pass
-
-    @abstractmethod
-    def generate_grading_standard(self, sample_students: Dict[str, Any], number: int) -> str:
-        """Generate grading standard and sample scores."""
-        pass
-
-    @abstractmethod
-    def grade_students_batch(self, students: Dict[str, Any]) -> Any:
-        """Grade a batch of students in a session."""
-        pass
-
-    @abstractmethod
-    def get_all_scores(self) -> Dict[str, Dict[str, Any]]:
-        """Return scores in legacy schema."""
-        pass
-
-    @abstractmethod
-    def get_grading_standard(self) -> str:
-        """Return grading standard text."""
         pass
 
 

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import ast
+import builtins
 import difflib
+import keyword
+import tokenize
+from functools import lru_cache
 import hashlib
 import io
 import re
@@ -13,9 +18,22 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import requests
 from PIL import Image
+from pydantic_core import SchemaValidator, SchemaError
 
 NEAR_TEXT_THRESHOLD = 0.985
 IMAGE_HASH_CACHE_LIMIT = 2048
+
+
+@lru_cache(maxsize=256)
+def keyword_rule(rule):
+    """Use Pydantic's linear-time regex engine on untrusted submissions."""
+    pattern = re.escape(rule[8:]) if rule.startswith("literal:") else rule.removeprefix("re:")
+    if not pattern.strip() or len(pattern) > 256:
+        raise ValueError("必检规则为空或过长")
+    try:
+        return SchemaValidator({"type": "str", "pattern": pattern})
+    except SchemaError as exc:
+        raise ValueError("无效或不受支持的必检正则") from exc
 
 
 @dataclass
@@ -63,13 +81,18 @@ class PlagiarismDetector:
         payload: Dict[str, Any],
         scores: Dict[str, float],
         image_similarity: bool = False,
+        required_keywords: Optional[List[str]] = None,
+        assignment_required_keywords: Optional[Dict[str, List[str]]] = None,
     ) -> Dict[str, Any]:
+        rules = (assignment_required_keywords or {}).get(assignment_id, required_keywords) or []
+        for rule in rules:
+            keyword_rule(rule)
         students_payload = payload.get("学生回答")
         if not isinstance(students_payload, dict):
             students_payload = {}
 
         signals = [
-            self._build_student_signal(name, answers, scores.get(name))
+            self._build_student_signal(name, answers, scores.get(name), rules)
             for name, answers in students_payload.items()
         ]
         groups = self._detect_text_groups(signals)
@@ -119,6 +142,7 @@ class PlagiarismDetector:
         name: str,
         answers: Any,
         current_score: Optional[float],
+        required_keywords=None,
     ) -> StudentSignals:
         answer_map = answers if isinstance(answers, dict) else {}
         text_parts: List[str] = []
@@ -137,7 +161,7 @@ class PlagiarismDetector:
             text_parts.append(question_text)
             image_urls.extend(images)
             if not answer.get("has_attachment"):
-                hard_flags.extend(self._hard_requirement_flags(question_id, question_text, images))
+                hard_flags.extend(self._hard_requirement_flags(question_id, question_text, images, required_keywords))
 
         full_text = "\n".join(text_parts)
         return StudentSignals(
@@ -152,8 +176,11 @@ class PlagiarismDetector:
             current_score=current_score,
         )
 
-    def _hard_requirement_flags(self, question_id: str, text: str, images: List[str]) -> List[str]:
+    def _hard_requirement_flags(self, question_id: str, text: str, images: List[str], required_keywords=None) -> List[str]:
         flags = [] if text.strip() or images else [f"{question_id}:空交"]
+        for rule in required_keywords or ():
+            if not keyword_rule(rule).isinstance_python(text):
+                flags.append(f"{question_id}:缺少必检项 {rule}")
         if self.requirement_rule:
             flags.extend(self.requirement_rule(question_id, text, images))
         return flags
@@ -426,6 +453,28 @@ class PlagiarismDetector:
 
     def _normalize_code_loose(self, text: str) -> str:
         normalized = unicodedata.normalize("NFKC", text or "").replace("\u00a0", " ")
+        try:
+            tree = ast.parse(normalized)
+            # A single word or a prose string is also a valid Python expression.
+            if not any(isinstance(node, (ast.stmt, ast.Call, ast.BinOp, ast.Compare))
+                       and not isinstance(node, ast.Expr) for node in ast.walk(tree)):
+                raise ValueError("not code")
+            names = {}
+            tokens = []
+            for token in tokenize.generate_tokens(io.StringIO(normalized).readline):
+                kind, value = token.type, token.string
+                if kind in (tokenize.COMMENT, tokenize.NL, tokenize.ENDMARKER):
+                    continue
+                if kind == tokenize.NAME and not keyword.iskeyword(value) and value not in vars(builtins):
+                    value = names.setdefault(value, f"VAR_{len(names) + 1}")
+                elif kind == tokenize.STRING:
+                    value = "STR"
+                elif kind in (tokenize.INDENT, tokenize.DEDENT, tokenize.NEWLINE):
+                    value = tokenize.tok_name[kind]
+                tokens.append(value)
+            return " ".join(tokens)
+        except (SyntaxError, ValueError, tokenize.TokenError, RecursionError):
+            pass
         normalized = re.sub(r"#.*", "", normalized)
         normalized = re.sub(r"(\"|')[^\"']*\.(png|jpg|jpeg)(\"|')", "IMGFILE", normalized, flags=re.I)
         normalized = re.sub(r"(\"|')[^\"']*(\"|')", "STR", normalized)

@@ -1,5 +1,5 @@
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Optional, Any, List, Union
+from typing import Annotated, Optional, Any, List, Union
 from datetime import datetime
 
 class UserBase(BaseModel):
@@ -66,10 +66,15 @@ class UploadBatchRequest(BaseModel):
     plagiarism_penalties: Optional[dict[str, dict[str, Any]]] = None
     plagiarism_review_id: Optional[str] = None
 
+KeywordList = Annotated[list[str], Field(max_length=64)]
+
+
 class PlagiarismReviewRequest(BaseModel):
     assignment_ids: List[str]
     image_similarity: bool = False
     force_refresh: bool = False
+    required_keywords: Optional[KeywordList] = None
+    assignment_required_keywords: Optional[dict[str, KeywordList]] = None
 
 class PlagiarismEvidence(BaseModel):
     type: str
@@ -316,3 +321,127 @@ class CrawlJobProgress(BaseModel):
     running: int
     pending: int
     percent: float
+
+
+class DashboardSummary(BaseModel):
+    total_tasks: int = 0
+    running_tasks: int = 0
+    pending_tasks: int = 0
+    success_tasks: int = 0
+    failed_tasks: int = 0
+    crawled_assignments: int = 0
+    graded_assignments: int = 0
+    uploaded_assignments: int = 0
+    manual_review_assignments: int = 0
+
+
+class DailyTrend(BaseModel):
+    date: str
+    crawl_success: int = 0
+    crawl_failed: int = 0
+    grade_success: int = 0
+    grade_failed: int = 0
+    upload_success: int = 0
+    upload_failed: int = 0
+    total_success: int = 0
+    total_failed: int = 0
+
+
+class DashboardMetrics(BaseModel):
+    days: int
+    summary: DashboardSummary
+    daily_trends: list[DailyTrend]
+
+
+class ScoreOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, pattern=r"\S")
+    score: float = Field(strict=True, ge=0, le=100, allow_inf_nan=False)
+    scoring_criteria: str | None = None
+    clear_manual_review: bool = Field(False, strict=True)
+
+
+class ScoreUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    overrides: list[ScoreOverride] = Field(min_length=1)
+
+
+class StudentScoreItem(BaseModel):
+    name: str
+    student_id: str | None
+    original_score: float | None
+    normalized_score: float | None
+    manual_score: float | None
+    final_score: float | None
+    scoring_criteria: str | None
+    has_attachment: bool
+    needs_manual_review: bool
+    is_manual_override: bool
+    updated_at: datetime | None
+    anomalies: list[str]
+
+
+class HistogramBucket(BaseModel):
+    bucket: str
+    count: int = 0
+
+
+class AssignmentScoreSummary(BaseModel):
+    scored_count: int
+    total_students: int
+    mean: float
+    median: float
+    max_score: float
+    min_score: float
+    manual_override_count: int
+    manual_review_count: int
+    histogram: list[HistogramBucket]
+
+
+class AssignmentScoresResponse(BaseModel):
+    assignment_id: str
+    assignment_title: str
+    has_scores: bool
+    updated_at: datetime | None
+    summary: AssignmentScoreSummary
+    students: list[StudentScoreItem]
+
+
+class StorageStats(BaseModel):
+    data_root_dir: str
+    tasks_total_dirs: int = 0
+    empty_upload_dirs: int = 0
+    redundant_history_dirs: int = 0
+    protected_dirs: int = 0
+    image_cache_files: int = 0
+    image_cache_bytes: int = 0
+    image_cache_max_bytes: int
+    image_cache_max_files: int
+    tasks_total_bytes: int = 0
+    total_bytes: int = 0
+
+
+class StorageCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    dry_run: bool = True
+    retention_days: int = Field(7, ge=0)
+    clean_empty_upload_dirs: bool = True
+    clean_image_cache: bool = True
+    clean_redundant_task_dirs: bool = True
+
+
+class StorageCleanupItem(BaseModel):
+    category: str
+    path: str
+    bytes: int
+
+
+class StorageCleanupResult(BaseModel):
+    dry_run: bool
+    removed_empty_upload_dirs: int
+    removed_image_cache_files: int
+    removed_redundant_task_dirs: int
+    protected_skipped_dirs: int
+    reclaimed_bytes: int
+    items: list[StorageCleanupItem]
+    stats_after: StorageStats

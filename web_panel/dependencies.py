@@ -53,3 +53,9 @@ def get_current_user(
     if not user:
         raise unauthorized
     return user
+
+
+def require_admin(current_user=Depends(get_current_user)):
+    if current_user.username != os.getenv("ADMIN_USER", "admin"):
+        raise HTTPException(403, "仅管理员可操作")
+    return current_user

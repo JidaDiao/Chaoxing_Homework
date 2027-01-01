@@ -4,8 +4,12 @@ from typing import Any, Dict, List, Optional, Set
 
 from .. import crud, schemas, dependencies, models
 from ..config_provider import config_provider
+from ..services.storage_manager import cache_lock, trim_cache
+from ..services.workspaces import child
+import tempfile
+from ..services.assignment_stats import with_review_counts
 from ..services.chaoxing_client import chaoxing_client
-from ..services.plagiarism_detector import PlagiarismDetector
+from ..services.plagiarism_detector import PlagiarismDetector, keyword_rule
 from ..services.task_manager import task_manager
 import hashlib
 import mimetypes
@@ -35,14 +39,14 @@ def _allowed_review_image_url(url: str) -> bool:
 
 
 def _review_image_cache_paths(url: str) -> tuple[Path, Path]:
-    data_root = str(config_provider.get("data_root_dir", "./homework") or "./homework")
-    cache_root = Path(data_root) / "_image_cache"
+    root = Path(config_provider.get("data_root_dir", "./homework") or "./homework").resolve()
+    cache_root = child(root, "_image_cache")
     cache_root.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha256(url.encode("utf-8")).hexdigest()
     suffix = Path(urlparse(url).path).suffix.lower()
     if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
         suffix = ".img"
-    return cache_root / f"{key}{suffix}", cache_root / f"{key}.json"
+    return child(cache_root, f"{key}{suffix}"), child(cache_root, f"{key}.json")
 
 
 def _image_content_type(content: bytes, fallback: Optional[str] = None) -> str:
@@ -330,9 +334,10 @@ async def list_assignments(
     refresh: bool = False,
 ):
     try:
-        return await chaoxing_client.list_assignments(
+        rows = await chaoxing_client.list_assignments(
             db, current_user.id, class_id, refresh=refresh
         )
+        return with_review_counts(db, rows)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
@@ -480,10 +485,20 @@ def review_plagiarism_groups(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="未选择作业")
 
     assignment_ids = list(dict.fromkeys(payload.assignment_ids))
+    rules = {key: (payload.assignment_required_keywords or {}).get(key, payload.required_keywords) or []
+             for key in assignment_ids}
+    try:
+        for values in rules.values():
+            for rule in values:
+                keyword_rule(rule)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    cache_rules = {key: values for key, values in rules.items() if values}
     if not payload.force_refresh:
         cached_review = _latest_review_record(db, assignment_ids, payload.image_similarity)
         cached_assignments = _load_review_assignments(cached_review)
-        if cached_review and cached_assignments is not None:
+        if (cached_review and cached_assignments is not None
+                and json.loads(cached_review.review_json).get("rules", {}) == cache_rules):
             return schemas.PlagiarismReviewResponse(
                 review_id=cached_review.id,
                 assignments=cached_assignments,
@@ -512,6 +527,7 @@ def review_plagiarism_groups(
                 payload=assignment_payload if isinstance(assignment_payload, dict) else {},
                 scores=scores,
                 image_similarity=payload.image_similarity,
+                required_keywords=rules[assignment_id],
             )
         )
 
@@ -519,7 +535,7 @@ def review_plagiarism_groups(
     review_record = models.PlagiarismReview(
         assignment_ids_json=_review_assignment_key(assignment_ids),
         image_similarity=bool(payload.image_similarity),
-        review_json=json.dumps({"assignments": reviews}, ensure_ascii=False),
+        review_json=json.dumps({"assignments": reviews, "rules": cache_rules}, ensure_ascii=False),
         decision_json=json.dumps(saved_decision, ensure_ascii=False) if saved_decision else None,
         status="draft",
     )
@@ -562,13 +578,20 @@ def get_plagiarism_image(
     if not _allowed_review_image_url(url):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不允许代理该图片地址")
 
-    cache_path, meta_path = _review_image_cache_paths(url)
-    if cache_path.exists():
-        return Response(
-            content=cache_path.read_bytes(),
-            media_type=_cached_image_media_type(cache_path, meta_path),
-            headers={"Cache-Control": "public, max-age=604800"},
-        )
+    with cache_lock:
+        try:
+            cache_path, meta_path = _review_image_cache_paths(url)
+        except ValueError as exc:
+            raise HTTPException(409, "图片缓存路径不安全") from exc
+        if cache_path.exists():
+            content = cache_path.read_bytes()
+            media_type = _cached_image_media_type(cache_path, meta_path)
+            cache_path.touch()
+            trim_cache(cache_path.parent.parent)
+            return Response(
+                content=content, media_type=media_type,
+                headers={"Cache-Control": "public, max-age=604800"},
+            )
 
     try:
         response = requests.get(
@@ -591,11 +614,18 @@ def get_plagiarism_image(
     if not content_type.startswith("image/"):
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="远端返回的不是图片")
 
-    cache_path.write_bytes(response.content)
-    meta_path.write_text(
-        json.dumps({"content_type": content_type, "source_url": url}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    with cache_lock:
+        with tempfile.TemporaryDirectory(dir=cache_path.parent) as tmp:
+            image = Path(tmp) / cache_path.name
+            metadata = Path(tmp) / meta_path.name
+            image.write_bytes(response.content)
+            metadata.write_text(
+                json.dumps({"content_type": content_type, "source_url": url}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            image.replace(cache_path)
+            metadata.replace(meta_path)
+        trim_cache(cache_path.parent.parent)
     return Response(
         content=response.content,
         media_type=content_type,

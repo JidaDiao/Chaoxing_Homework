@@ -8,7 +8,7 @@ def has_answer_body(answer):
     return any(str(t).strip() for t in answer.get("text") or []) or bool(answer.get("images"))
 
 
-def attachment_info(answers):
+def attachment_info(answers, *, respect_review=False):
     attachments = []
     has_attachment = manual = False
     for answer in answers.values():
@@ -18,14 +18,15 @@ def attachment_info(answers):
         attachments.extend(item for item in files if isinstance(item, dict))
         attached = bool(files or answer.get("has_attachment"))
         has_attachment |= attached
-        manual |= bool(answer.get("needs_manual_review") or (attached and not has_answer_body(answer)))
+        reviewed = respect_review and answer.get("attachment_reviewed") is True
+        manual |= bool(answer.get("needs_manual_review") or (attached and not reviewed and not has_answer_body(answer)))
     return dict(has_attachment=has_attachment, needs_manual_review=manual, attachments=attachments)
 
 
 def student_info(payload, name):
     meta = (payload.get("student_meta") or {}).get(name) or {}
     answers = payload["学生回答"].get(name)
-    info = attachment_info(answers if isinstance(answers, dict) else {})
+    info = attachment_info(answers if isinstance(answers, dict) else {}, respect_review=True)
     info["needs_manual_review"] |= bool(meta.get("grading_review"))
     info["student_id"] = meta.get("student_id")
     for flag in ("has_attachment", "needs_manual_review"):

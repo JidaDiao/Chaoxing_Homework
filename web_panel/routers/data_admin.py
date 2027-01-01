@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from core.homework import attachment_info, has_answer_body, student_info
 from .. import crud, schemas, dependencies, models
+from ..services.assignment_stats import with_review_counts
 
 router = APIRouter(
     prefix="/data",
@@ -90,36 +91,7 @@ def delete_class(class_id: str, db: Session = Depends(dependencies.get_db)):
 @router.get("/classes/{class_id}/assignments", response_model=List[schemas.Assignment])
 def list_assignments(class_id: str, db: Session = Depends(dependencies.get_db)):
     assignments = crud.list_assignments_with_results(db, class_id)
-    if not assignments:
-        return []
-    result = models.CrawlResult
-    latest = (db.query(result.id)
-              .filter(result.assignment_id == models.Assignment.id)
-              .order_by(result.fetched_at.desc(), result.id.desc())
-              .correlate(models.Assignment).limit(1).scalar_subquery())
-    rows = (db.query(models.Assignment.id, result.payload_json)
-            .join(result, result.id == latest).filter(models.Assignment.class_id == class_id))
-    counts = {}
-    for assignment_id, raw in rows:
-        try:
-            payload = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(payload, dict) and isinstance(payload.get("学生回答"), dict):
-            review_count = 0
-            attachment_review = False
-            for name in payload["学生回答"]:
-                info = student_info(payload, name)
-                if info["needs_manual_review"]:
-                    review_count += 1
-                    attachment_review |= info["has_attachment"]
-            counts[assignment_id] = review_count, attachment_review
-    output = []
-    for row in assignments:
-        item = schemas.Assignment.model_validate(row)
-        item.manual_review_count, item.has_attachment_manual_review = counts.get(row.id, (0, False))
-        output.append(item)
-    return output
+    return with_review_counts(db, assignments)
 
 
 @router.get("/assignments/{assignment_id}", response_model=schemas.Assignment)
@@ -127,7 +99,7 @@ def get_assignment(assignment_id: str, db: Session = Depends(dependencies.get_db
     assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
     if not assignment:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="作业不存在")
-    return assignment
+    return with_review_counts(db, [assignment])[0]
 
 
 @router.patch("/assignments/{assignment_id}", response_model=schemas.Assignment)

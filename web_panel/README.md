@@ -1,6 +1,6 @@
 # Chaoxing Homework Control Panel
 
-A web-based interface for managing the Chaoxing Homework grading system.
+FastAPI serves the React + Tailwind SPA at `/` and serves its Vite assets under `/static/autograde-pro/`.
 
 ## Features
 
@@ -33,7 +33,7 @@ Start the server using Uvicorn:
 ```
 
 Access the dashboard at [http://127.0.0.1:8000](http://127.0.0.1:8000).
-Autograde UI is available at [http://127.0.0.1:8000/autograde](http://127.0.0.1:8000/autograde).
+From the repository root, `make web` runs the same service. Set `PORT` to change the port. The panel reads the project `.env` before initializing SQLite and keys. Explicit environment variables take priority. Tests set `FASTAPI_TESTING=1` to skip this step.
 
 ## Local storage and authentication
 
@@ -47,7 +47,7 @@ Autograde UI is available at [http://127.0.0.1:8000/autograde](http://127.0.0.1:
 ## Development
 
 - **Backend**: FastAPI (Python)
-- **Frontend**: HTML/JS + Bootstrap (Jinja2 Templates)
+- **Frontend**: React, TypeScript, Tailwind and Vite in `src/autograde-pro/`
 - **Database**: SQLite (`web_panel.db`)
 
 ## Course Crawl API (Summary)
@@ -60,8 +60,26 @@ Autograde UI is available at [http://127.0.0.1:8000/autograde](http://127.0.0.1:
 - `GET /classes/{class_id}/assignments`
 - `POST /crawl/jobs`
 
-### Running Tests
+## Metrics, scores and storage
+
+Read endpoints require a signed-in user. Score changes and cleanup (including previews) require the administrator selected by `ADMIN_USER`. Missing authentication returns 401 and insufficient privileges return 403.
+
+- `GET /dashboard/metrics?days=7` accepts 7–30 days. Summary totals cover all records. The daily series uses UTC completion dates with a start-date fallback and zeroes for missing dates. Each crawl job mirrored in the task table counts once.
+- `GET /assignments/{assignment_id}/scores` lists students from the latest successful grade. The effective score for each student uses the manual override, then the normalized score, then the original score. Unscored students count toward the roster only. Scores below 60 and at least 90 are flagged. A missing assignment returns 404 and a missing workspace returns an empty overview.
+- `PUT /assignments/{assignment_id}/scores` accepts a nonempty batch such as `{"overrides":[{"name":"张三","score":85,"scoring_criteria":"已核验","clear_manual_review":true}]}`. Use the exact student key from GET and a finite number from 0 to 100. An omitted or null comment retains the existing comment. Pending reviews stay out of Excel until cleared. The panel stores timestamps and changes in `manual_score_overrides.json` in the grade workspace. Upload penalties apply to a fresh copy only. Regrading creates a new workspace.
+- `POST /assignments/plagiarism-review` accepts optional `required_keywords` and `assignment_required_keywords`. An assignment-specific list replaces the default list. Each rule is a case-sensitive regular expression checked on each non-attachment answer. Prefix a literal string with `literal:`. Unsupported expressions return 422. With no rules the panel applies no course-specific requirements.
+- `GET /storage/stats` reports managed task and image-cache space, including paired image metadata. `IMAGE_CACHE_MAX_MB` and `IMAGE_CACHE_MAX_FILES` default to 200 MiB and 1,000 images. Oldest entries are evicted first.
+- Preview `POST /storage/cleanup` with `{"dry_run":true,"retention_days":7}` before setting `dry_run` to false. The switches `clean_empty_upload_dirs`, `clean_image_cache` and `clean_redundant_task_dirs` default to true. Empty upload folders are eligible immediately. Retention applies to cached images and failed, stopped or superseded grade workspaces. Active and queued tasks, the latest successful grade per assignment and unrecognized directories are preserved. Preview counts describe candidates and `stats_after` shows actual disk state.
+
+## Verification
+
+Run from the repository root.
 
 ```bash
-.venv/bin/pytest
+make test
+make lint
+make frontend-build
+node --test src/autograde-pro/manual-review.smoke.mjs
 ```
+
+The test suite uses a temporary SQLite database and temporary key, homework and log directories. It mocks external services. The frontend target runs `npm ci`, `npx tsc --noEmit` and `npm run build` in `src/autograde-pro/`. Commit the corresponding build under `src/static/autograde-pro/` with UI changes.

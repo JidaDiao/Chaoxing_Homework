@@ -30,9 +30,12 @@ class FileManager(IFileManager):
         files = glob.glob(os.path.join(directory, "*.xls"))
         if len(files) != 1:
             raise ValueError("需要唯一的 Excel 模板文件")
-        workbook = xlrd.open_workbook(files[0], formatting_info=True)
-        sheet = workbook.sheet_by_index(0)
-        headers = [str(cell).strip().replace("／", "/").replace(" ", "") for cell in sheet.row_values(1)]
+        try:
+            workbook = xlrd.open_workbook(files[0], formatting_info=True)
+            sheet = workbook.sheet_by_index(0)
+            headers = [str(cell).strip().replace("／", "/").replace(" ", "") for cell in sheet.row_values(1)]
+        except (xlrd.XLRDError, IndexError) as exc:
+            raise ValueError("无法读取 Excel 模板或表头") from exc
 
         def column(label):
             return next((i for i, header in enumerate(headers) if label in header), None)
@@ -87,7 +90,9 @@ class FileManager(IFileManager):
                 raise ValueError("同一学生匹配到多行，已停止写入")
             target.write(row, grade_col, grade)
             written[key] = grade
-            if write_grading_comments and comment_col is not None and item.get("scoring_criteria"):
+            if write_grading_comments and comment_col is not None and (
+                item.get("scoring_criteria") or item.get("clear_comment")
+            ):
                 comment = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(item["scoring_criteria"])).strip()
                 if comment.startswith(("=", "+", "-", "@")):
                     comment = "'" + comment

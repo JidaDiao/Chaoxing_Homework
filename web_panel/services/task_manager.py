@@ -19,7 +19,9 @@ from .. import models, schemas, crud, database
 from ..config_provider import config_provider
 from .logger import task_logger, QueueHandler
 from core.browser import BrowserManager
-from core.homework import merge_results, student_info
+from core.homework import merge_results
+from .scores import ScoreBook
+from .workspaces import child, task_directory, workspace_lock
 from crawler.processor import HomeworkProcessor, UploadUnconfirmed
 from grader.file_manager import FileManager
 
@@ -206,8 +208,7 @@ class TaskManager:
         self._set_progress(task.id, "running", 0, 0, "任务初始化")
 
     def _resolve_grade_root(self, task_id: str) -> Path:
-        data_root = str(config_provider.get("data_root_dir", "./homework") or "./homework")
-        return Path(data_root) / "_tasks" / task_id
+        return task_directory(task_id)
 
     def _prepare_grade_workspace(self, assignment_id: str, task_id: str) -> Path:
         db = database.SessionLocal()
@@ -232,7 +233,7 @@ class TaskManager:
                 json.dump(payload, handle, ensure_ascii=False, indent=2)
 
             filename = template.filename or f"{assignment_id}.xls"
-            template_path = workspace / filename
+            template_path = child(workspace, filename)
             with open(template_path, "wb") as handle:
                 handle.write(bytes(template.content))
 
@@ -246,59 +247,44 @@ class TaskManager:
         task_id: str,
         db: Optional[Session] = None,
     ) -> Path:
-        close_db = False
         if db is None:
-            db = database.SessionLocal()
-            close_db = True
-        try:
+            with database.SessionLocal() as session:
+                return self._prepare_upload_template(assignment_id, task_id, session)
+        with workspace_lock:
             template = crud.get_import_template_by_assignment(db, assignment_id)
             if not template:
                 raise RuntimeError("未找到该作业的导入模板")
-
-            graded_task = (
-                db.query(models.Task)
-                .join(models.TaskMeta, models.TaskMeta.task_id == models.Task.id)
-                .filter(models.TaskMeta.assignment_id == assignment_id)
-                .filter(models.Task.type == "grade")
-                .filter(models.Task.status == "success")
-                .order_by(models.Task.end_time.desc(), models.Task.start_time.desc())
-                .first()
-            )
-            if not graded_task:
+            book = ScoreBook(db, assignment_id)
+            if not book.directory:
                 raise RuntimeError("未找到该作业的批改结果文件，请先批改")
-
-            graded_workspace = self._resolve_grade_root(graded_task.id)
-            if not graded_workspace.exists():
-                raise RuntimeError("批改结果目录不存在，请重新批改")
-
-            source_path = None
-            preferred_name = template.filename or f"{assignment_id}.xls"
-            preferred_path = graded_workspace / preferred_name
-            if preferred_path.exists():
-                source_path = preferred_path
-            else:
-                candidates = sorted(graded_workspace.glob("*.xls"))
-                if not candidates:
-                    raise RuntimeError("未找到批改后的成绩模板文件")
-                if len(candidates) == 1:
-                    source_path = candidates[0]
-                else:
-                    matched = next((p for p in candidates if assignment_id in p.name), None)
-                    if matched:
-                        source_path = matched
-                    else:
-                        names = ", ".join(p.name for p in candidates)
-                        raise RuntimeError(f"找到多个模板文件，无法确定上传文件: {names}")
-
+            source = book.template_path(db, assignment_id)
             workspace = self._resolve_grade_root(task_id)
+            if workspace == book.directory:
+                raise ValueError("上传工作目录与批改目录冲突")
             workspace.mkdir(parents=True, exist_ok=True)
-            filename = preferred_name if source_path else f"{assignment_id}.xls"
-            target_path = workspace / filename
-            shutil.copy2(source_path, target_path)
-            return target_path
-        finally:
-            if close_db:
-                db.close()
+            target = child(workspace, template.filename or source.name)
+            if any(workspace.iterdir()) or target.suffix.lower() != ".xls":
+                raise ValueError("上传目录非空或模板格式不正确")
+            try:
+                shutil.copy2(source, target)
+                book.write_template(workspace)
+                return target
+            except Exception:
+                self._discard_upload(target)
+                raise
+
+    @staticmethod
+    def _discard_upload(path):
+        if path is None:
+            return
+        with workspace_lock:
+            try:
+                if path.parent != task_directory(path.parent.name) or path.suffix.lower() != ".xls":
+                    return
+                child(path.parent, path.name).unlink(missing_ok=True)
+                path.parent.rmdir()  # Only remove an empty, dedicated upload directory.
+            except (OSError, ValueError) as exc:
+                logging.warning("保留未清理的上传目录: %s", exc)
 
     def _set_progress(
         self,
@@ -537,39 +523,8 @@ class TaskManager:
         return normalized
 
     def _load_latest_scores(self, assignment_id: str, db: Session) -> Dict[str, float]:
-        graded_task = (
-            db.query(models.Task)
-            .join(models.TaskMeta, models.TaskMeta.task_id == models.Task.id)
-            .filter(models.TaskMeta.assignment_id == assignment_id)
-            .filter(models.Task.type == "grade")
-            .filter(models.Task.status == "success")
-            .order_by(models.Task.end_time.desc(), models.Task.start_time.desc())
-            .first()
-        )
-        if not graded_task:
-            return {}
-
-        workspace = self._resolve_grade_root(graded_task.id)
-        for filename in ("normalized_student_score.json", "original_student_score.json"):
-            path = workspace / filename
-            if not path.exists():
-                continue
-            try:
-                with open(path, "r", encoding="utf-8") as handle:
-                    data = json.load(handle)
-            except Exception:
-                continue
-            scores: Dict[str, float] = {}
-            if isinstance(data, dict):
-                for name, value in data.items():
-                    raw_score = value.get("score") if isinstance(value, dict) else value
-                    try:
-                        scores[str(name)] = float(raw_score)
-                    except (TypeError, ValueError):
-                        continue
-            if scores:
-                return scores
-        return {}
+        with workspace_lock:
+            return ScoreBook(db, assignment_id).values()
 
     def _apply_plagiarism_penalty(
         self,
@@ -589,7 +544,9 @@ class TaskManager:
         ]
         if not students:
             return
-        scores = self._load_latest_scores(assignment_id, db)
+        with workspace_lock:
+            book = ScoreBook(db, assignment_id) if db is not None else None
+            scores = book.values() if book else self._load_latest_scores(assignment_id, db)
         if not scores:
             return
 
@@ -609,16 +566,10 @@ class TaskManager:
             else:
                 adjusted[student] = min(current, amount)
 
-        metadata = {}
-        if db is not None:
-            crawl = crud.get_latest_crawl_result_by_assignment(db, assignment_id)
-            if crawl:
-                data = json.loads(crawl.payload_json)
-                metadata = data.get("student_meta") or {}
-                for name in data.get("学生回答") or {}:
-                    if student_info(data, name)["needs_manual_review"]:
-                        adjusted.pop(name, None)
-        FileManager.save_grades(adjusted, base_dir=str(template_path.parent), student_meta=metadata)
+        if book:
+            book.write_template(template_path.parent, adjusted)
+        else:
+            FileManager.save_grades(adjusted, base_dir=str(template_path.parent))
 
     def _plagiarism_exempt_students(self) -> set[str]:
         raw_value = config_provider.get("plagiarism_exempt_students", []) or []
@@ -730,14 +681,10 @@ class TaskManager:
                         raise
                     await self._recover_driver(browser, generation, cookies, exc)
         finally:
+            self._discard_upload(template_path)
+            db.close()
             if browser:
                 await browser.stop()
-            if template_path:
-                try:
-                    template_path.unlink()
-                except FileNotFoundError:
-                    pass
-            db.close()
 
     @staticmethod
     async def _recover_driver(browser, generation, cookies, exc):
@@ -886,11 +833,7 @@ class TaskManager:
                         failed += 1
                         logging.warning("批量上传失败: %s -> %s", assignment_id, exc)
                     finally:
-                        if template_path:
-                            try:
-                                template_path.unlink()
-                            except FileNotFoundError:
-                                pass
+                        self._discard_upload(template_path)
                         if db_local:
                             db_local.close()
                         async with progress_lock:
