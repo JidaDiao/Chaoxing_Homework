@@ -1,8 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ChaoxingCourse, ChaoxingClass, ChaoxingAssignment, DataStudentSummary, DataStudentDetail } from '../types';
 import { mockApi } from '../services/mockApi';
+import { ManualReviewBadge, needsReview } from './ManualReviewBadge';
 import { Button } from './ui/Button';
 import { formatLocalTime } from '../utils/time';
+
+const hasReviewFlag = (student?: DataStudentSummary | DataStudentDetail) =>
+  student?.needs_manual_review || student?.has_attachment;
+
+const getReviewInfo = (detail: DataStudentDetail) => {
+  const answers = Object.values(detail.answers || {});
+  const attachments = detail.attachments?.length ? detail.attachments
+    : answers.flatMap(answer => Array.isArray(answer?.attachments) ? answer.attachments : []);
+  return {
+    flagged: hasReviewFlag(detail) || attachments.length > 0 || answers.some(hasReviewFlag),
+    names: attachments.map(file => file?.name || '未命名附件').join('、'),
+  };
+};
 
 export const DataBrowserView: React.FC = () => {
   const [courses, setCourses] = useState<ChaoxingCourse[]>([]);
@@ -10,6 +24,9 @@ export const DataBrowserView: React.FC = () => {
   const [assignments, setAssignments] = useState<ChaoxingAssignment[]>([]);
   const [students, setStudents] = useState<DataStudentSummary[]>([]);
   const [studentDetail, setStudentDetail] = useState<DataStudentDetail | null>(null);
+
+  const [detailError, setDetailError] = useState(false);
+  const [detailRevision, setDetailRevision] = useState(0);
 
   const [activeCourseId, setActiveCourseId] = useState<string>('');
   const [activeClassId, setActiveClassId] = useState<string>('');
@@ -69,13 +86,6 @@ export const DataBrowserView: React.FC = () => {
     setAssignmentPayloadLoaded(true);
   };
 
-  const loadStudentDetail = async (assignmentId: string, studentName: string) => {
-    const data = await mockApi.dataGetStudentDetail(assignmentId, studentName);
-    setStudentDetail(data);
-    setStudentDraftName(data.name);
-    setStudentDraftJson(JSON.stringify(data.answers, null, 2));
-  };
-
   useEffect(() => {
     loadCourses().catch(console.error);
   }, []);
@@ -123,12 +133,27 @@ export const DataBrowserView: React.FC = () => {
   }, [activeAssignmentId]);
 
   useEffect(() => {
-    if (!activeAssignmentId || !activeStudentName) {
-      setStudentDetail(null);
-      return;
-    }
-    loadStudentDetail(activeAssignmentId, activeStudentName).catch(console.error);
-  }, [activeAssignmentId, activeStudentName]);
+    setStudentDetail(null);
+    setDetailError(false);
+    if (!activeAssignmentId || !activeStudentName) return;
+    let cancelled = false;
+    mockApi.dataGetStudentDetail(activeAssignmentId, activeStudentName).then(data => {
+      if (cancelled) return;
+      setStudentDetail(data);
+      setStudentDraftName(data.name);
+      setStudentDraftJson(JSON.stringify(data.answers, null, 2));
+      // Older summaries may omit flags that are only present on individual answers.
+      const { flagged } = getReviewInfo(data);
+      setStudents(items => items.map(item => item.name === activeStudentName ? {
+        ...item,
+        student_id: data.student_id || item.student_id,
+        needs_manual_review: item.needs_manual_review || flagged,
+      } : item));
+    }).catch(() => {
+      if (!cancelled) setDetailError(true);
+    });
+    return () => { cancelled = true; };
+  }, [activeAssignmentId, activeStudentName, detailRevision]);
 
   useEffect(() => {
     if (!activeCourse) {
@@ -246,6 +271,7 @@ export const DataBrowserView: React.FC = () => {
     await loadStudents(activeAssignmentId);
     const nextName = updated.name || studentDraftName || activeStudentName;
     setActiveStudentName(nextName);
+    if (nextName === activeStudentName) setDetailRevision(n => n + 1);
   };
 
   const handleDeleteCourse = async () => {
@@ -294,7 +320,9 @@ export const DataBrowserView: React.FC = () => {
     await loadStudents(activeAssignmentId);
   };
 
-  const showStudentPanel = !!activeStudentName && !!studentDetail;
+  const activeStudent = students.find(item => item.name === activeStudentName);
+  const reviewInfo = useMemo(() => studentDetail && getReviewInfo(studentDetail), [studentDetail]);
+  const showStudentPanel = !!activeStudentName && studentDetail?.name === activeStudentName;
   const showAssignmentPanel = !!activeAssignmentId && !activeStudentName;
   const showClassPanel = !!activeClassId && !activeAssignmentId;
   const showCoursePanel = !!activeCourseId && !activeClassId;
@@ -352,6 +380,7 @@ export const DataBrowserView: React.FC = () => {
                   ? item.status
                   : (item.pending_count === 0 ? 'graded' : 'ungraded')
               } ${item.pending_count !== undefined ? `· 未批阅 ${item.pending_count}` : ''}`}
+              badge={needsReview(item) && <ManualReviewBadge count={item.manual_review_count} />}
               isActive={activeAssignmentId === item.id}
               onClick={() => setActiveAssignmentId(item.id)}
             />
@@ -368,7 +397,8 @@ export const DataBrowserView: React.FC = () => {
             <SelectionItem
               key={item.name}
               title={item.name}
-              subtitle={`作答题数: ${item.answer_count}`}
+              subtitle={`${item.student_id ? '学号 ' + item.student_id + ' · ' : ''}作答题数: ${item.answer_count}`}
+              badge={hasReviewFlag(item) && <ManualReviewBadge />}
               isActive={activeStudentName === item.name}
               onClick={() => setActiveStudentName(item.name)}
             />
@@ -381,13 +411,19 @@ export const DataBrowserView: React.FC = () => {
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">学生作业详情</h3>
-                <div className="text-xs text-slate-500">{activeStudentName}</div>
+                <div className="text-xs text-slate-600">
+                  {activeStudentName}{activeStudent?.student_id && ` · 学号 ${activeStudent.student_id}`}
+                </div>
+                {(reviewInfo?.flagged || hasReviewFlag(activeStudent)) && <ManualReviewBadge />}
               </div>
               <div className="flex gap-2">
                 <Button variant="danger" onClick={handleDeleteStudent}>删除学生</Button>
                 <Button variant="primary" onClick={handleSaveStudent}>保存修改</Button>
               </div>
             </div>
+            {reviewInfo?.names && (
+              <p className="text-sm text-slate-700 break-all">附件列表 · {reviewInfo.names}</p>
+            )}
             <div className="grid grid-cols-12 gap-4">
               <div className="col-span-4">
                 <label className="text-xs text-slate-500">学生姓名</label>
@@ -407,6 +443,13 @@ export const DataBrowserView: React.FC = () => {
               </div>
             </div>
           </div>
+        ) : activeStudentName ? (
+          detailError ? (
+            <div role="alert" className="flex items-center gap-2 text-sm text-slate-700">
+              学生作业加载失败
+              <Button variant="secondary" onClick={() => setDetailRevision(n => n + 1)}>重试</Button>
+            </div>
+          ) : <p role="status">正在加载学生作业…</p>
         ) : showAssignmentPanel && activeAssignment ? (
           <div className="space-y-4">
             <div className="flex items-center justify-between">
@@ -538,12 +581,13 @@ const SelectionColumn: React.FC<{
 const SelectionItem: React.FC<{
   title: string;
   subtitle?: string;
+  badge?: React.ReactNode;
   isActive?: boolean;
   onClick: () => void;
-}> = ({ title, subtitle, isActive, onClick }) => (
-  <div
+}> = ({ title, subtitle, badge, isActive, onClick }) => (
+  <button type="button" aria-pressed={isActive}
     className={`
-      flex items-center gap-3 p-3 rounded cursor-pointer transition-all border
+      w-full text-left focus-ring flex items-center gap-3 p-3 rounded cursor-pointer transition-all border
       ${isActive ? 'bg-blue-50 border-blue-200' : 'bg-white border-transparent hover:bg-slate-50 hover:border-slate-200'}
     `}
     onClick={onClick}
@@ -551,9 +595,10 @@ const SelectionItem: React.FC<{
     <div className="flex-1 min-w-0">
       <div className={`text-sm font-medium truncate ${isActive ? 'text-blue-700' : 'text-slate-700'}`}>{title}</div>
       {subtitle && <div className="text-xs truncate mt-0.5 text-slate-500">{subtitle}</div>}
+      {badge}
     </div>
     {isActive && <div className="w-1.5 h-1.5 rounded-full bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.35)]"></div>}
-  </div>
+  </button>
 );
 
 const InputField = ({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) => (

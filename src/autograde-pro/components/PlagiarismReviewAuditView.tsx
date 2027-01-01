@@ -393,12 +393,9 @@ export const PlagiarismReviewAuditView: React.FC = () => {
                         {questionIds.length === 0 ? (
                           <div className="rounded-md border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">没有可展示的原始答案</div>
                         ) : questionIds.map(questionId => (
-                          <QuestionComparison
-                            key={questionId}
-                            questionId={questionId}
-                            left={left}
-                            right={right}
-                          />
+                          <React.Fragment key={questionId}>
+                            <QuestionComparison questionId={questionId} left={left} right={right} />
+                          </React.Fragment>
                         ))}
                       </div>
                     </>
@@ -511,26 +508,9 @@ const AnswerPanel = ({
       <div className="mb-2 text-xs font-semibold text-slate-500">截图</div>
       {answer?.images?.length ? (
         <div className="grid grid-cols-2 gap-2">
-          {answer.images.map((url) => {
-            const id = imageId(url);
-            const shared = commonImageIds.has(id);
-            const imageUrl = mockApi.plagiarismImageUrl(url);
-            return (
-              <a
-                key={url}
-                href={imageUrl}
-                target="_blank"
-                rel="noreferrer"
-                className={`block overflow-hidden rounded-md border bg-slate-50 ${shared ? 'border-rose-300' : 'border-slate-200'}`}
-                title={id}
-              >
-                <img src={imageUrl} alt="学生提交截图" className="h-36 w-full object-contain bg-white" />
-                <div className={`truncate px-2 py-1 text-[10px] ${shared ? 'text-rose-700 bg-rose-50' : 'text-slate-500 bg-slate-50'}`}>
-                  {shared ? '共同截图 · ' : ''}{id}
-                </div>
-              </a>
-            );
-          })}
+          {answer.images.map(url => (
+            <ReviewImage key={url} url={url} shared={commonImageIds.has(imageId(url))} />
+          ))}
         </div>
       ) : (
         <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-4 text-center text-xs text-slate-500">
@@ -540,3 +520,48 @@ const AnswerPanel = ({
     </div>
   </div>
 );
+
+const ReviewImage: React.FC<{ url: string; shared: boolean }> = ({ url, shared }) => {
+  const [src, setSrc] = useState('');
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl = '';
+    mockApi.getPlagiarismImage(url, controller.signal).then(blob => {
+      if (controller.signal.aborted) return;
+      // Only open raster images under the application's origin.
+      if (!/^image\/(png|jpe?g|gif|webp|bmp|avif|apng)$/i.test(blob.type)) {
+        setFailed(true);
+        return;
+      }
+      objectUrl = URL.createObjectURL(blob);
+      setSrc(objectUrl);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [url]);
+
+  if (failed || !src) {
+    return <span className="text-xs text-slate-600">{failed ? '截图加载失败' : '截图加载中…'}</span>;
+  }
+  const id = imageId(url);
+  return (
+    <a
+      href={src}
+      target="_blank"
+      rel="noreferrer"
+      className={`block overflow-hidden rounded-md border bg-slate-50 ${shared ? 'border-rose-300' : 'border-slate-200'}`}
+      title={id}
+    >
+      <img src={src} alt="学生提交截图" onError={() => setFailed(true)} className="h-36 w-full object-contain bg-white" />
+      <div className={`truncate px-2 py-1 text-[10px] ${shared ? 'text-rose-700 bg-rose-50' : 'text-slate-500 bg-slate-50'}`}>
+        {shared ? '共同截图 · ' : ''}{id}
+      </div>
+    </a>
+  );
+};

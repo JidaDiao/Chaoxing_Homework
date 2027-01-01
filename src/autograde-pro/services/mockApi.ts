@@ -1,22 +1,59 @@
 
-import { ConfigItem, Task, LogMessage, ChaoxingCourse, ChaoxingClass, ChaoxingAssignment, ChaoxingRefreshStatus, TaskResult, CrawlJob, CrawlJobRequest, CrawlItem, TaskProgress, DataStudentSummary, DataStudentDetail, PlagiarismPenalty, PlagiarismReviewDecision, PlagiarismReviewResponse, PlagiarismReviewListItem, PlagiarismReviewDetail } from '../types';
+import { CurrentUser, ConfigItem, Task, LogMessage, ChaoxingCourse, ChaoxingClass, ChaoxingAssignment, ChaoxingRefreshStatus, TaskResult, CrawlJob, CrawlJobRequest, CrawlItem, TaskProgress, DataStudentSummary, DataStudentDetail, PlagiarismPenalty, PlagiarismReviewDecision, PlagiarismReviewResponse, PlagiarismReviewListItem, PlagiarismReviewDetail } from '../types';
 
 // Configuration
 // 运行时注入优先，便于同一份前端产物部署到不同后端地址。
 const runtimeApiBase = (window as typeof window & { __API_BASE__?: string }).__API_BASE__;
 const API_BASE = runtimeApiBase || import.meta.env.VITE_API_BASE || ''; 
 
-// Helper for requests
-const getHeaders = () => {
-  return {
-    'Content-Type': 'application/json',
-  };
+const TOKEN_KEY = 'autograde.access_token:' + API_BASE;
+let unauthorizedHandler: (() => void) | undefined;
+let sessionVersion = 0;
+let memoryToken: string | null = null;
+let storageAvailable = true;
+
+const getToken = () => {
+  if (!storageAvailable) return memoryToken;
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return memoryToken;
+  }
+};
+
+const setToken = (token: string | null) => {
+  sessionVersion++;
+  memoryToken = token;
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    storageAvailable = false;
+    // Storage may be blocked. Keep this tab usable with the in-memory token.
+  }
+};
+
+export class UnauthorizedError extends Error {}
+
+const request = async (path: string, init: RequestInit = {}) => {
+  const version = sessionVersion;
+  const token = getToken();
+  const headers = new Headers(init.headers);
+  if (token) headers.set('Authorization', 'Bearer ' + token);
+  if (typeof init.body === 'string') headers.set('Content-Type', 'application/json');
+  const res = await fetch(API_BASE + path, { ...init, headers, credentials: 'include' });
+  if (res.status === 401) {
+    // A late failure from a previous session must not sign out a new login.
+    if (version === sessionVersion && token === getToken()) {
+      setToken(null);
+      unauthorizedHandler?.();
+    }
+    throw new UnauthorizedError('登录已失效，请重新登录');
+  }
+  return res;
 };
 
 const handleResponse = async (res: Response) => {
-  if (res.status === 401) {
-    throw new Error('接口未授权，请检查本机服务配置');
-  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || err.message || `API 错误: ${res.status}`);
@@ -37,46 +74,66 @@ const flattenConfigGroups = (data: unknown): ConfigItem[] => {
 
 export const mockApi = {
   // --- Auth ---
+  setUnauthorizedHandler: (handler?: () => void) => {
+    unauthorizedHandler = handler;
+  },
+
+  onTokenChange: (onChange: () => void) => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== TOKEN_KEY && event.key !== null) return;
+      sessionVersion++;
+      onChange();
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  },
+
   login: async (username: string, password: string) => {
-    const formData = new URLSearchParams();
-    formData.append('username', username);
-    formData.append('password', password);
-    
-    const res = await fetch(`${API_BASE}/token`, {
+    const res = await request('/token', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: formData
+      body: new URLSearchParams({ username, password }),
     });
-    
-    if (!res.ok) throw new Error('登录失败，请检查账号密码');
-    return res.json();
+    const data = await handleResponse(res);
+    if (!data.access_token) throw new Error('登录响应缺少凭据');
+    setToken(data.access_token);
+    return data;
+  },
+
+  getMe: async (signal?: AbortSignal): Promise<CurrentUser> => {
+    return request('/auth/me', { signal, cache: 'no-store' }).then(handleResponse);
+  },
+
+  logout: async () => {
+    try {
+      await request('/auth/logout', { method: 'POST' }).then(handleResponse);
+    } finally {
+      setToken(null);
+    }
   },
 
   // --- Configs ---
   getConfigs: async (): Promise<ConfigItem[]> => {
-    const data = await fetch(`${API_BASE}/configs`, { headers: getHeaders() }).then(handleResponse);
+    const data = await request('/configs/').then(handleResponse);
     return flattenConfigGroups(data);
   },
 
   updateConfigs: async (configs: ConfigItem[]) => {
     const payload = configs.map(({ key, value }) => ({ key, value }));
-    return await fetch(`${API_BASE}/configs`, {
+    return await request('/configs/', {
       method: 'PUT',
-      headers: getHeaders(),
       body: JSON.stringify(payload)
     }).then(handleResponse);
   },
 
   getPlagiarismExemptStudents: async (): Promise<string[]> => {
-    const data = await fetch(`${API_BASE}/configs`, { headers: getHeaders() }).then(handleResponse);
+    const data = await request('/configs/').then(handleResponse);
     const config = flattenConfigGroups(data).find(item => item.key === 'plagiarism_exempt_students');
     return normalizeStudentNames(config?.value ?? []);
   },
 
   updatePlagiarismExemptStudents: async (students: string[]) => {
-    return await fetch(`${API_BASE}/configs`, {
+    return await request('/configs/', {
       method: 'PUT',
-      headers: getHeaders(),
       body: JSON.stringify([
         {
           key: 'plagiarism_exempt_students',
@@ -92,42 +149,37 @@ export const mockApi = {
     if (options?.skip !== undefined) params.set('skip', String(options.skip));
     if (options?.limit !== undefined) params.set('limit', String(options.limit));
     const suffix = params.toString() ? `?${params.toString()}` : '';
-    return await fetch(`${API_BASE}/tasks${suffix}`, { headers: getHeaders() }).then(handleResponse);
+    return await request(`/tasks${suffix}`).then(handleResponse);
   },
 
   createTask: async (type: 'crawl' | 'grade', assignmentId?: string) => {
-    return await fetch(`${API_BASE}/tasks`, {
+    return await request('/tasks', {
       method: 'POST',
-      headers: getHeaders(),
       body: JSON.stringify({ type, assignment_id: assignmentId || undefined })
     }).then(handleResponse);
   },
 
   stopTask: async (id: string) => {
-    return await fetch(`${API_BASE}/tasks/${id}/cancel`, {
+    return await request(`/tasks/${id}/cancel`, {
       method: 'POST',
-      headers: getHeaders()
     }).then(handleResponse);
   },
 
   resumeTask: async (id: string) => {
-    return await fetch(`${API_BASE}/tasks/${id}/resume`, {
+    return await request(`/tasks/${id}/resume`, {
       method: 'POST',
-      headers: getHeaders()
     }).then(handleResponse);
   },
   
   retryTask: async (id: string) => {
-    return await fetch(`${API_BASE}/tasks/${id}/retry`, {
+    return await request(`/tasks/${id}/retry`, {
       method: 'POST',
-      headers: getHeaders()
     }).then(handleResponse);
   },
 
   deleteTask: async (id: string) => {
-    const res = await fetch(`${API_BASE}/tasks/${id}`, {
+    const res = await request(`/tasks/${id}`, {
       method: 'DELETE',
-      headers: getHeaders()
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -137,16 +189,15 @@ export const mockApi = {
   },
 
   getTaskResults: async (id: string): Promise<TaskResult> => {
-    return await fetch(`${API_BASE}/tasks/${id}/results`, { headers: getHeaders() }).then(handleResponse);
+    return await request(`/tasks/${id}/results`).then(handleResponse);
   },
 
   getTaskProgress: async (id: string): Promise<TaskProgress> => {
-    return await fetch(`${API_BASE}/tasks/${id}/progress`, { headers: getHeaders() }).then(handleResponse);
+    return await request(`/tasks/${id}/progress`).then(handleResponse);
   },
 
   downloadTaskResults: async (id: string) => {
-    const url = `${API_BASE}/tasks/${id}/results/download`;
-    const res = await fetch(url, { headers: getHeaders() });
+    const res = await request(`/tasks/${id}/results/download`);
     if (!res.ok) throw new Error('下载失败');
     const blob = await res.blob();
     const downloadUrl = window.URL.createObjectURL(blob);
@@ -159,14 +210,13 @@ export const mockApi = {
   },
   
   clearTaskLogs: async (id: string) => {
-     return await fetch(`${API_BASE}/tasks/${id}/logs`, {
+     return await request(`/tasks/${id}/logs`, {
          method: 'DELETE',
-         headers: getHeaders()
      }).then(handleResponse);
   },
   
   downloadTaskLogs: async (id: string) => {
-     const res = await fetch(`${API_BASE}/tasks/${id}/logs/download`, { headers: getHeaders() });
+     const res = await request(`/tasks/${id}/logs/download`);
      if(!res.ok) throw new Error('下载日志失败');
      const blob = await res.blob();
      const url = window.URL.createObjectURL(blob);
@@ -180,7 +230,7 @@ export const mockApi = {
   subscribeLogs: (taskId: string, callback: (log: LogMessage) => void) => {
     const controller = new AbortController();
 
-    fetch(`${API_BASE}/tasks/${taskId}/logs`, {
+    request(`/tasks/${taskId}/logs`, {
       headers: {
         'Accept': 'text/event-stream'
       },
@@ -226,7 +276,7 @@ export const mockApi = {
         }
       }
     }).catch(err => {
-      if (err.name !== 'AbortError') {
+      if (err.name !== 'AbortError' && !(err instanceof UnauthorizedError)) {
         console.error('SSE Error:', err);
         callback({ timestamp: new Date().toISOString(), level: 'ERROR', message: '日志连接中断' });
       }
@@ -237,52 +287,48 @@ export const mockApi = {
 
   // --- Chaoxing API ---
   cxLoginPassword: async (username: string, password: string) => {
-    return await fetch(`${API_BASE}/chaoxing/session/password`, {
+    return await request('/chaoxing/session/password', {
       method: 'POST',
-      headers: getHeaders(),
       body: JSON.stringify({ username, password })
     }).then(handleResponse);
   },
   
   cxGetQRCode: async () => {
-    return await fetch(`${API_BASE}/chaoxing/session/qr`, { headers: getHeaders() }).then(handleResponse);
+    return await request('/chaoxing/session/qr').then(handleResponse);
   },
   
   cxCheckQRCode: async (qr_id: string) => {
-     return await fetch(`${API_BASE}/chaoxing/session/qr/confirm`, {
+     return await request('/chaoxing/session/qr/confirm', {
          method: 'POST',
-         headers: getHeaders(),
          body: JSON.stringify({ qr_id })
      }).then(handleResponse);
   },
 
   cxLogout: async () => {
-     return await fetch(`${API_BASE}/chaoxing/session`, {
+     return await request('/chaoxing/session', {
          method: 'DELETE',
-         headers: getHeaders()
      }).then(handleResponse);
   },
 
   cxGetCourses: async (): Promise<ChaoxingCourse[]> => {
-     return await fetch(`${API_BASE}/courses`, { headers: getHeaders() }).then(handleResponse);
+     return await request('/courses').then(handleResponse);
   },
 
   cxRefreshChaoxing: async (): Promise<ChaoxingRefreshStatus> => {
-     return await fetch(`${API_BASE}/chaoxing/refresh`, {
+     return await request('/chaoxing/refresh', {
          method: 'POST',
-         headers: getHeaders()
      }).then(handleResponse);
   },
   cxGetRefreshStatus: async (): Promise<ChaoxingRefreshStatus> => {
-     return await fetch(`${API_BASE}/chaoxing/refresh`, { headers: getHeaders() }).then(handleResponse);
+     return await request('/chaoxing/refresh').then(handleResponse);
   },
 
   cxGetClasses: async (courseId: string): Promise<ChaoxingClass[]> => {
-     return await fetch(`${API_BASE}/courses/${courseId}/classes`, { headers: getHeaders() }).then(handleResponse);
+     return await request(`/courses/${courseId}/classes`).then(handleResponse);
   },
 
   cxGetAssignments: async (classId: string): Promise<ChaoxingAssignment[]> => {
-     const data = await fetch(`${API_BASE}/classes/${classId}/assignments`, { headers: getHeaders() }).then(handleResponse);
+     const data = await request(`/classes/${classId}/assignments`).then(handleResponse);
      return data.map((d: any) => ({
          ...d,
          name: d.title || d.name,
@@ -292,36 +338,35 @@ export const mockApi = {
   },
 
   cxCreateCrawlJob: async (selection: CrawlJobRequest['selection']) => {
-     return await fetch(`${API_BASE}/crawl/jobs`, {
+     return await request('/crawl/jobs', {
          method: 'POST',
-         headers: getHeaders(),
          body: JSON.stringify({ selection })
      }).then(handleResponse);
   },
   
   cxGetCrawlJobs: async (): Promise<CrawlJob[]> => {
-      return await fetch(`${API_BASE}/crawl/jobs`, { headers: getHeaders() }).then(handleResponse);
+      return await request('/crawl/jobs').then(handleResponse);
   },
 
   cxGetCrawlJobProgress: async (jobId: string): Promise<{ percent: number }> => {
-      return await fetch(`${API_BASE}/crawl/jobs/${jobId}/progress`, { headers: getHeaders() }).then(handleResponse);
+      return await request(`/crawl/jobs/${jobId}/progress`).then(handleResponse);
   },
 
   cxGetCrawlJobItems: async (jobId: string): Promise<CrawlItem[]> => {
-      return await fetch(`${API_BASE}/crawl/jobs/${jobId}/items`, { headers: getHeaders() }).then(handleResponse);
+      return await request(`/crawl/jobs/${jobId}/items`).then(handleResponse);
   },
 
   // --- Data Browser ---
   dataGetCourses: async (): Promise<ChaoxingCourse[]> => {
-     return await fetch(`${API_BASE}/data/courses`, { headers: getHeaders() }).then(handleResponse);
+     return await request('/data/courses').then(handleResponse);
   },
 
   dataGetClasses: async (courseId: string): Promise<ChaoxingClass[]> => {
-     return await fetch(`${API_BASE}/data/courses/${courseId}/classes`, { headers: getHeaders() }).then(handleResponse);
+     return await request(`/data/courses/${courseId}/classes`).then(handleResponse);
   },
 
   dataGetAssignments: async (classId: string): Promise<ChaoxingAssignment[]> => {
-     const data = await fetch(`${API_BASE}/data/classes/${classId}/assignments`, { headers: getHeaders() }).then(handleResponse);
+     const data = await request(`/data/classes/${classId}/assignments`).then(handleResponse);
      return data.map((d: any) => ({
          ...d,
          name: d.title || d.name,
@@ -331,9 +376,8 @@ export const mockApi = {
   },
 
   uploadAssignmentTemplate: async (assignmentId: string) => {
-     return await fetch(`${API_BASE}/assignments/${assignmentId}/upload-template`, {
+     return await request(`/assignments/${assignmentId}/upload-template`, {
        method: 'POST',
-       headers: getHeaders(),
      }).then(handleResponse);
   },
   uploadAssignmentTemplates: async (
@@ -341,9 +385,8 @@ export const mockApi = {
     plagiarismPenalties?: Record<string, PlagiarismPenalty>,
     plagiarismReviewId?: string | null,
   ) => {
-     return await fetch(`${API_BASE}/assignments/upload-templates`, {
+     return await request('/assignments/upload-templates', {
        method: 'POST',
-       headers: getHeaders(),
        body: JSON.stringify({
          assignment_ids: assignmentIds,
          plagiarism_penalties: plagiarismPenalties || {},
@@ -353,9 +396,8 @@ export const mockApi = {
   },
 
   reviewPlagiarismGroups: async (assignmentIds: string[], imageSimilarity = false): Promise<PlagiarismReviewResponse> => {
-     return await fetch(`${API_BASE}/assignments/plagiarism-review`, {
+     return await request('/assignments/plagiarism-review', {
        method: 'POST',
-       headers: getHeaders(),
        body: JSON.stringify({ assignment_ids: assignmentIds, image_similarity: imageSimilarity }),
      }).then(handleResponse);
   },
@@ -364,53 +406,48 @@ export const mockApi = {
     reviewId: string,
     decision: PlagiarismReviewDecision,
   ) => {
-     return await fetch(`${API_BASE}/assignments/plagiarism-review/${reviewId}/decision`, {
+     return await request(`/assignments/plagiarism-review/${reviewId}/decision`, {
        method: 'POST',
-       headers: getHeaders(),
        body: JSON.stringify(decision),
      }).then(handleResponse);
   },
 
   listPlagiarismReviews: async (): Promise<PlagiarismReviewListItem[]> => {
-     return await fetch(`${API_BASE}/assignments/plagiarism-reviews`, {
-       headers: getHeaders(),
-     }).then(handleResponse);
+     return await request('/assignments/plagiarism-reviews').then(handleResponse);
   },
 
   getPlagiarismReviewDetail: async (reviewId: string): Promise<PlagiarismReviewDetail> => {
-     return await fetch(`${API_BASE}/assignments/plagiarism-review/${reviewId}`, {
-       headers: getHeaders(),
-     }).then(handleResponse);
+     return await request(`/assignments/plagiarism-review/${reviewId}`).then(handleResponse);
   },
 
-  plagiarismImageUrl: (url: string): string => {
-     return `${API_BASE}/assignments/plagiarism-image?url=${encodeURIComponent(url)}`;
+  getPlagiarismImage: async (url: string, signal: AbortSignal) => {
+    const res = await request(`/assignments/plagiarism-image?url=${encodeURIComponent(url)}`, { signal });
+    if (!res.ok) throw new Error('截图加载失败');
+    return res.blob();
   },
 
   dataGetAssignmentPayload: async (assignmentId: string): Promise<{ payload: Record<string, any> }> => {
-     return await fetch(`${API_BASE}/data/assignments/${assignmentId}/payload`, { headers: getHeaders() }).then(handleResponse);
+     return await request(`/data/assignments/${assignmentId}/payload`).then(handleResponse);
   },
 
   dataGetStudents: async (assignmentId: string): Promise<DataStudentSummary[]> => {
-     return await fetch(`${API_BASE}/data/assignments/${assignmentId}/students`, { headers: getHeaders() }).then(handleResponse);
+     return await request(`/data/assignments/${assignmentId}/students`).then(handleResponse);
   },
 
   dataGetStudentDetail: async (assignmentId: string, studentName: string): Promise<DataStudentDetail> => {
-     return await fetch(`${API_BASE}/data/assignments/${assignmentId}/students/${encodeURIComponent(studentName)}`, { headers: getHeaders() }).then(handleResponse);
+     return await request(`/data/assignments/${assignmentId}/students/${encodeURIComponent(studentName)}`).then(handleResponse);
   },
 
   dataUpdateCourse: async (courseId: string, payload: { name?: string; course_url?: string | null }) => {
-     return await fetch(`${API_BASE}/data/courses/${courseId}`, {
+     return await request(`/data/courses/${courseId}`, {
        method: 'PATCH',
-       headers: getHeaders(),
        body: JSON.stringify(payload),
      }).then(handleResponse);
   },
 
   dataUpdateClass: async (classId: string, payload: { name?: string }) => {
-     return await fetch(`${API_BASE}/data/classes/${classId}`, {
+     return await request(`/data/classes/${classId}`, {
        method: 'PATCH',
-       headers: getHeaders(),
        body: JSON.stringify(payload),
      }).then(handleResponse);
   },
@@ -419,17 +456,15 @@ export const mockApi = {
     assignmentId: string,
     payload: { title?: string; status?: string; due_at?: string | null; review_url?: string | null; pending_count?: number | null }
   ) => {
-     return await fetch(`${API_BASE}/data/assignments/${assignmentId}`, {
+     return await request(`/data/assignments/${assignmentId}`, {
        method: 'PATCH',
-       headers: getHeaders(),
        body: JSON.stringify(payload),
      }).then(handleResponse);
   },
 
   dataUpdateAssignmentPayload: async (assignmentId: string, payload: { payload: Record<string, any> }) => {
-     return await fetch(`${API_BASE}/data/assignments/${assignmentId}/payload`, {
+     return await request(`/data/assignments/${assignmentId}/payload`, {
        method: 'PUT',
-       headers: getHeaders(),
        body: JSON.stringify(payload),
      }).then(handleResponse);
   },
@@ -439,38 +474,33 @@ export const mockApi = {
     studentName: string,
     payload: { name?: string | null; answers: Record<string, any> }
   ) => {
-     return await fetch(`${API_BASE}/data/assignments/${assignmentId}/students/${encodeURIComponent(studentName)}`, {
+     return await request(`/data/assignments/${assignmentId}/students/${encodeURIComponent(studentName)}`, {
        method: 'PUT',
-       headers: getHeaders(),
        body: JSON.stringify(payload),
      }).then(handleResponse);
   },
 
   dataDeleteCourse: async (courseId: string) => {
-     return await fetch(`${API_BASE}/data/courses/${courseId}`, {
+     return await request(`/data/courses/${courseId}`, {
        method: 'DELETE',
-       headers: getHeaders(),
      }).then(handleResponse);
   },
 
   dataDeleteClass: async (classId: string) => {
-     return await fetch(`${API_BASE}/data/classes/${classId}`, {
+     return await request(`/data/classes/${classId}`, {
        method: 'DELETE',
-       headers: getHeaders(),
      }).then(handleResponse);
   },
 
   dataDeleteAssignment: async (assignmentId: string) => {
-     return await fetch(`${API_BASE}/data/assignments/${assignmentId}`, {
+     return await request(`/data/assignments/${assignmentId}`, {
        method: 'DELETE',
-       headers: getHeaders(),
      }).then(handleResponse);
   },
 
   dataDeleteStudent: async (assignmentId: string, studentName: string) => {
-     return await fetch(`${API_BASE}/data/assignments/${assignmentId}/students/${encodeURIComponent(studentName)}`, {
+     return await request(`/data/assignments/${assignmentId}/students/${encodeURIComponent(studentName)}`, {
        method: 'DELETE',
-       headers: getHeaders(),
      }).then(handleResponse);
   }
 };

@@ -1,36 +1,44 @@
 
 import React, { useState } from 'react';
-import { mockApi } from '../services/mockApi';
+import { mockApi, UnauthorizedError } from '../services/mockApi';
 import { Button } from './ui/Button';
 import { MascotLogo } from './ui/MascotLogo';
 
 interface LoginFormProps {
-  onLoginSuccess: (token: string) => void;
+  notice?: string;
+  onLoginSuccess: () => void;
 }
 
-export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess }) => {
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('admin');
+export const LoginForm: React.FC<LoginFormProps> = ({ notice, onLoginSuccess }) => {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLoading) return;
+    if (!username.trim() || !password) {
+      setError('请输入账号和密码');
+      return;
+    }
     setIsLoading(true);
     setError('');
     try {
-      const res = await mockApi.login(username, password);
-      onLoginSuccess(res.access_token);
+      await mockApi.login(username.trim(), password);
+      onLoginSuccess();
     } catch (err) {
-      setError('认证失败：请检查用户名或密码');
+      setError(err instanceof UnauthorizedError
+        ? '账号或密码错误，请重新输入'
+        : '登录失败，请检查网络或稍后重试');
     } finally {
       setIsLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center relative px-4 py-10">
-      <div className="w-full max-w-[420px] p-9 dv-card relative z-20 anim-fade-up">
+    <div className="h-full overflow-y-auto flex relative px-4 py-10">
+      <div className="m-auto w-full max-w-[420px] p-9 dv-card relative z-20 anim-fade-up">
         
         <div className="mb-8 flex flex-col items-center text-center">
           <div className="w-14 h-14 mb-4 rounded-2xl flex items-center justify-center border border-blue-200 bg-blue-50 text-blue-700 shadow-sm">
@@ -42,9 +50,14 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess }) => {
 
         <form onSubmit={handleSubmit} className="space-y-5">
           <div>
-            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-2">账号 (Account)</label>
+            <label htmlFor="username" className="block text-[10px] font-bold text-slate-500 uppercase mb-2">账号 (Account)</label>
             <input 
-              type="text" 
+              type="text"
+              id="username"
+              name="username"
+              autoComplete="username"
+              required
+              disabled={isLoading}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               className="w-full dv-input rounded-xl px-4 py-3 text-sm focus-ring"
@@ -53,9 +66,14 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess }) => {
           </div>
           
           <div>
-             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-2">密码 (Password)</label>
+            <label htmlFor="password" className="block text-[10px] font-bold text-slate-500 uppercase mb-2">密码 (Password)</label>
             <input 
-              type="password" 
+              type="password"
+              id="password"
+              name="password"
+              autoComplete="current-password"
+              required
+              disabled={isLoading}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               className="w-full dv-input rounded-xl px-4 py-3 text-sm focus-ring"
@@ -63,8 +81,9 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess }) => {
             />
           </div>
 
+          {notice && !error && <p role="status" className="text-sm text-slate-600">{notice}</p>}
           {error && (
-            <div className="text-rose-700 text-xs bg-rose-50 p-3 border border-rose-200 rounded-lg flex items-center gap-2">
+            <div role="alert" className="text-rose-700 text-xs bg-rose-50 p-3 border border-rose-200 rounded-lg flex items-center gap-2">
                <span className="block w-1.5 h-1.5 bg-rose-500 rounded-full"></span>
                {error}
             </div>
@@ -78,10 +97,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess }) => {
             立即登录
           </Button>
         </form>
-        
-        <div className="mt-6 text-center text-[10px] text-slate-500 font-mono">
-           v3.1.0-STABLE • 安全连接已建立
-        </div>
+
       </div>
     </div>
   );

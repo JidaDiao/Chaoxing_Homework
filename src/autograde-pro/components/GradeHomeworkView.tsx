@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AssignmentPlagiarismReview, ChaoxingAssignment, ChaoxingClass, ChaoxingCourse, PlagiarismPenalty } from '../types';
 import { mockApi } from '../services/mockApi';
+import { ManualReviewBadge, needsReview } from './ManualReviewBadge';
 import { Button } from './ui/Button';
 import { UploadStatusBadge } from './UploadStatusBadge';
 
@@ -19,7 +20,7 @@ export const GradeHomeworkView: React.FC = () => {
   const [courses, setCourses] = useState<ChaoxingCourse[]>([]);
   const [classes, setClasses] = useState<ChaoxingClass[]>([]);
   const [assignments, setAssignments] = useState<ChaoxingAssignment[]>([]);
-  const [selectedAssignmentIds, setSelectedAssignmentIds] = useState<Set<string>>(new Set());
+  const [selection, setSelection] = useState<Map<string, ChaoxingAssignment>>(new Map());
   const [isUploading, setIsUploading] = useState(false);
   const [reviewAssignments, setReviewAssignments] = useState<AssignmentPlagiarismReview[]>([]);
   const [activeReviewId, setActiveReviewId] = useState<string | null>(null);
@@ -31,9 +32,17 @@ export const GradeHomeworkView: React.FC = () => {
   const [exemptStudentNames, setExemptStudentNames] = useState<string[]>([]);
   const [exemptStudentDraft, setExemptStudentDraft] = useState('');
   const [isSavingExemptStudents, setIsSavingExemptStudents] = useState(false);
-  const selectedAssignmentsInView = assignments.filter(a => selectedAssignmentIds.has(a.id));
+  const selectedAssignmentsInView = assignments.filter(a => selection.has(a.id));
   const isAllAssignmentsSelected = assignments.length > 0 && selectedAssignmentsInView.length === assignments.length;
-  const selectedAssignment = selectedAssignmentsInView.length === 1 ? selectedAssignmentsInView[0] : null;
+  // A selection can span classes. Prefer refreshed rows when returning to a class.
+  const visibleById = new Map<string, ChaoxingAssignment>(assignments.map(a => [a.id, a]));
+  const selected = Array.from<ChaoxingAssignment>(selection.values()).map(a => visibleById.get(a.id) ?? a);
+  const selectedIds = selected.map(a => a.id);
+  const selectedAssignment = selected.length === 1 ? selected[0] : null;
+  const flagged = selected.filter(needsReview);
+  const reviewCount = flagged.every(a => (a.manual_review_count ?? 0) > 0)
+    ? flagged.reduce((total, a) => total + (a.manual_review_count ?? 0), 0)
+    : null;
 
   const resolveAssignmentStatus = (assignment: ChaoxingAssignment) => {
     const rawStatus = assignment.status && String(assignment.status).trim().length > 0 && assignment.status !== 'unknown'
@@ -41,10 +50,10 @@ export const GradeHomeworkView: React.FC = () => {
       : '';
     return rawStatus ? rawStatus : (assignment.pending_count === 0 ? 'graded' : 'ungraded');
   };
-  const invalidUploadAssignments = selectedAssignmentsInView.filter(
+  const invalidUploadAssignments = selected.filter(
     assignment => resolveAssignmentStatus(assignment) !== 'graded'
   );
-  const canUpload = selectedAssignmentIds.size > 0 && invalidUploadAssignments.length === 0;
+  const canUpload = selection.size > 0 && invalidUploadAssignments.length === 0;
 
   useEffect(() => {
     mockApi.dataGetCourses().then(setCourses).catch(console.error);
@@ -68,7 +77,7 @@ export const GradeHomeworkView: React.FC = () => {
       const requestedCourseId = activeCourseId;
       setClasses([]);
       setActiveClassId('');
-      setSelectedAssignmentIds(new Set<string>());
+      setSelection(new Map());
       mockApi.dataGetClasses(requestedCourseId).then((data) => {
         if (!cancelled && requestedCourseId === activeCourseId) {
           setClasses(data);
@@ -77,7 +86,7 @@ export const GradeHomeworkView: React.FC = () => {
     } else {
       setClasses([]);
       setActiveClassId('');
-      setSelectedAssignmentIds(new Set<string>());
+      setSelection(new Map());
     }
     return () => {
       cancelled = true;
@@ -96,7 +105,7 @@ export const GradeHomeworkView: React.FC = () => {
       }).catch(console.error);
     } else {
       setAssignments([]);
-      setSelectedAssignmentIds(new Set<string>());
+      setSelection(new Map());
     }
     return () => {
       cancelled = true;
@@ -104,18 +113,17 @@ export const GradeHomeworkView: React.FC = () => {
   }, [activeClassId]);
 
   const handleStartGrade = async () => {
-    if (selectedAssignmentIds.size === 0) {
+    if (selection.size === 0) {
       alert('请选择作业进行自动批改');
       return;
     }
     try {
-      const ids = Array.from(selectedAssignmentIds) as string[];
       const results = await Promise.allSettled(
-        ids.map(id => mockApi.createTask('grade', id))
+        selectedIds.map(id => mockApi.createTask('grade', id))
       );
       const failed = results.filter(r => r.status === 'rejected');
       if (failed.length > 0) {
-        alert(`部分任务创建失败：${failed.length}/${ids.length}`);
+        alert(`部分任务创建失败：${failed.length}/${selectedIds.length}`);
       } else {
         alert('批改任务已创建，请前往【任务管理】查看进度');
       }
@@ -135,7 +143,7 @@ export const GradeHomeworkView: React.FC = () => {
   };
 
   const handleUploadTemplate = async () => {
-    if (selectedAssignmentIds.size === 0) {
+    if (selection.size === 0) {
       alert('请选择作业进行上传');
       return;
     }
@@ -146,14 +154,13 @@ export const GradeHomeworkView: React.FC = () => {
     }
     setIsUploading(true);
     try {
-      const ids = Array.from(selectedAssignmentIds) as string[];
-      const review = await mockApi.reviewPlagiarismGroups(ids, imageSimilarityEnabled);
+      const review = await mockApi.reviewPlagiarismGroups(selectedIds, imageSimilarityEnabled);
       const exemptNames = await mockApi.getPlagiarismExemptStudents();
       setExemptStudentNames(exemptNames);
       setExemptStudentDraft(exemptNames.join('\n'));
       const groups = review.assignments.flatMap(item => item.groups);
       if (groups.length === 0) {
-        await submitUpload(ids, {}, review.review_id || null);
+        await submitUpload(selectedIds, {}, review.review_id || null);
       } else {
         setReviewAssignments(review.assignments);
         setActiveReviewId(review.review_id || null);
@@ -265,10 +272,9 @@ export const GradeHomeworkView: React.FC = () => {
   const handleConfirmPenaltyUpload = async () => {
     setIsUploading(true);
     try {
-      const ids = Array.from(selectedAssignmentIds) as string[];
       const penalties = buildSelectedPenalties();
       await saveReviewDecision('uploaded');
-      await submitUpload(ids, penalties, activeReviewId);
+      await submitUpload(selectedIds, penalties, activeReviewId);
       setShowPenaltyReview(false);
       setReviewAssignments([]);
       setSelectedPenaltyGroups(new Set<string>());
@@ -283,7 +289,6 @@ export const GradeHomeworkView: React.FC = () => {
   const handleSkipPenaltyUpload = async () => {
     setIsUploading(true);
     try {
-      const ids = Array.from(selectedAssignmentIds) as string[];
       if (activeReviewId) {
         await mockApi.savePlagiarismReviewDecision(activeReviewId, {
           selected_group_keys: Array.from(selectedPenaltyGroups),
@@ -293,7 +298,7 @@ export const GradeHomeworkView: React.FC = () => {
           status: 'skipped',
         }).catch(() => undefined);
       }
-      await submitUpload(ids, {}, activeReviewId);
+      await submitUpload(selectedIds, {}, activeReviewId);
       setShowPenaltyReview(false);
       setReviewAssignments([]);
       setSelectedPenaltyGroups(new Set<string>());
@@ -317,21 +322,22 @@ export const GradeHomeworkView: React.FC = () => {
     setSelectedPenaltyGroups(new Set(keys));
   };
 
-  const toggleAssignmentSelection = (id: string) => {
-    const next = new Set<string>(selectedAssignmentIds);
+  const toggleAssignmentSelection = (assignment: ChaoxingAssignment) => {
+    const { id } = assignment;
+    const next = new Map(selection);
     if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setSelectedAssignmentIds(next);
+    else next.set(id, assignment);
+    setSelection(next);
   };
 
   const toggleAllAssignments = () => {
-    const next = new Set<string>(selectedAssignmentIds);
+    const next = new Map(selection);
     if (isAllAssignmentsSelected) {
       assignments.forEach(a => next.delete(a.id));
     } else {
-      assignments.forEach(a => next.add(a.id));
+      assignments.forEach(a => next.set(a.id, a));
     }
-    setSelectedAssignmentIds(next);
+    setSelection(next);
   };
 
   return (
@@ -404,20 +410,27 @@ export const GradeHomeworkView: React.FC = () => {
                   inferredStatus === 'ungraded' ? 'text-amber-600' :
                   inferredStatus === 'pending' ? 'text-blue-600' : 'text-slate-500'
                 }
+                reviewBadge={needsReview(a) && <ManualReviewBadge count={a.manual_review_count} />}
                 statusBadge={<UploadStatusBadge status={a.upload_status} uploadedAt={a.uploaded_at} />}
-                isSelected={selectedAssignmentIds.has(a.id)}
-                onCheck={() => toggleAssignmentSelection(a.id)}
+                isSelected={selection.has(a.id)}
+                onCheck={() => toggleAssignmentSelection(a)}
                 showCheckbox
-                onClick={() => toggleAssignmentSelection(a.id)}
+                onClick={() => toggleAssignmentSelection(a)}
               />
             );
           })}
         </SelectionColumn>
       </div>
 
-      <div className="h-16 gb-card flex items-center justify-between px-6 bg-white border-t border-slate-200 shadow-sm">
+      <div className="min-h-16 py-2 gb-card flex flex-wrap gap-2 items-center justify-between px-6 bg-white border-t border-slate-200 shadow-sm">
         <div className="text-sm text-slate-600">
-          已选择 <span className="text-slate-900 font-bold">{selectedAssignmentIds.size}</span> 份作业
+          已选择 <span className="text-slate-900 font-bold">{selection.size}</span> 份作业
+          {flagged.length > 0 && (
+            <span className="ml-3">
+              <ManualReviewBadge count={reviewCount} />
+              {flagged.length > 1 && reviewCount && <span className="text-xs text-amber-900"> 按人次统计</span>}
+            </span>
+          )}
           {invalidUploadAssignments.length > 0 && (
             <span className="ml-3 text-amber-600">
               包含 {invalidUploadAssignments.length} 个未批改作业，上传已禁用
@@ -440,13 +453,13 @@ export const GradeHomeworkView: React.FC = () => {
             className="px-6"
             isLoading={isUploading}
           >
-            {selectedAssignmentIds.size === 1 && selectedAssignment?.upload_status === '上传失败'
+            {selection.size === 1 && selectedAssignment?.upload_status === '上传失败'
               ? '重试上传'
               : '上传批量模板'}
           </Button>
           <Button
             variant="primary"
-            disabled={selectedAssignmentIds.size === 0}
+            disabled={selection.size === 0}
             onClick={handleStartGrade}
             className="px-8"
           >
@@ -789,10 +802,11 @@ const SelectionItem: React.FC<{
   isSelected?: boolean;
   statusColor?: string;
   statusBadge?: React.ReactNode;
+  reviewBadge?: React.ReactNode;
   onClick: () => void;
   onCheck?: () => void;
   showCheckbox?: boolean;
-}> = ({ title, subtitle, isActive, isSelected = false, statusColor, statusBadge, onClick, onCheck, showCheckbox = false }) => (
+}> = ({ title, subtitle, isActive, isSelected = false, statusColor, statusBadge, reviewBadge, onClick, onCheck, showCheckbox = false }) => (
   <div
     className={`
       flex items-center gap-3 p-3 rounded cursor-pointer transition-all border
@@ -803,6 +817,8 @@ const SelectionItem: React.FC<{
     {showCheckbox ? (
       <input
         type="checkbox"
+        aria-label={title}
+        onClick={e => e.stopPropagation()}
         checked={isSelected}
         onChange={(e) => { e.stopPropagation(); onCheck?.(); }}
         className="w-4 h-4 rounded bg-white border-slate-300 accent-emerald-600 shrink-0"
@@ -811,6 +827,7 @@ const SelectionItem: React.FC<{
     <div className="flex-1 min-w-0">
       <div className={`text-sm font-medium truncate ${isActive ? 'text-blue-700' : 'text-slate-700'}`}>{title}</div>
       {subtitle && <div className={`text-xs truncate mt-0.5 ${statusColor || 'text-slate-500'}`}>{subtitle}</div>}
+      {reviewBadge}
     </div>
     {statusBadge ? <div className="shrink-0">{statusBadge}</div> : null}
     {isActive && <div className="w-1.5 h-1.5 rounded-full bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.35)]"></div>}

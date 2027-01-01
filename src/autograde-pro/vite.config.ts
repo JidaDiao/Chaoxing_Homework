@@ -9,6 +9,7 @@ export default defineConfig(() => {
         port: 3000,
         host: '0.0.0.0',
         proxy: {
+          '/auth': 'http://127.0.0.1:8000',
           '/token': 'http://127.0.0.1:8000',
           '/configs': 'http://127.0.0.1:8000',
           '/tasks': 'http://127.0.0.1:8000',

@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { ConfigItem } from '../types';
-import { mockApi } from '../services/mockApi';
+import { mockApi, UnauthorizedError } from '../services/mockApi';
 import { Button } from './ui/Button';
 
 interface ConfigPanelProps {
@@ -78,7 +78,6 @@ const HIDDEN_CONFIG_KEYS = new Set([
   'class_list',
   'homework_name_list',
   'phonenumber',
-  'password',
   'login_url',
   'use_qr_code',
   'temperature_prepare',
@@ -105,16 +104,26 @@ const IMAGE_RESIZE_HELP: Record<string, string> = {
   image_long_edge_max: '短边≥短边最小值且长边>该值时触发缩放；缩放比例取短边缩到最小值和长边缩到最大值中分辨率更高的那个。',
 };
 
+const SECRET_MASK = '********';
+const isSecret = (config: ConfigItem) =>
+  config.key === 'api_key' || config.key === 'password' || config.is_secret;
+
+const maskSecrets = (configs: ConfigItem[]) => configs.map(config => {
+  if (!isSecret(config)) return config;
+  const configured = config.configured || Boolean(config.value);
+  return { ...config, configured, value: configured ? SECRET_MASK : '' };
+});
+
 export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) => {
   const [activeGroup, setActiveGroup] = useState<ConfigItem['group']>('LLM');
-  const [localConfigs, setLocalConfigs] = useState<ConfigItem[]>(configs);
+  const [localConfigs, setLocalConfigs] = useState<ConfigItem[]>(() => maskSecrets(configs));
   const [isSaving, setIsSaving] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [query, setQuery] = useState('');
   const [showChangedOnly, setShowChangedOnly] = useState(false);
 
   useEffect(() => {
-    setLocalConfigs(configs);
+    setLocalConfigs(maskSecrets(configs));
   }, [configs]);
 
   const groups = [
@@ -132,13 +141,15 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
   }, [activeGroup, visibleGroups]);
 
   const handleSave = async () => {
+    if (isSaving) return;
     setIsSaving(true);
     try {
       await mockApi.updateConfigs(localConfigs);
+      setLocalConfigs(maskSecrets(localConfigs));
       onUpdate();
       alert('配置已保存');
     } catch (e) {
-      alert('保存失败');
+      if (!(e instanceof UnauthorizedError)) alert('保存失败，请重试');
     } finally {
       setIsSaving(false);
     }
@@ -149,7 +160,7 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
   };
 
   const normalizedQuery = query.trim().toLowerCase();
-  const originalMap = new Map(configs.map(c => [c.key, c.value]));
+  const originalMap = new Map(maskSecrets(configs).map(c => [c.key, c.value]));
   const isConfigChanged = (config: ConfigItem) => {
     const original = originalMap.get(config.key);
     return JSON.stringify(original ?? null) !== JSON.stringify(config.value ?? null);
@@ -165,6 +176,42 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
   };
   const totalChanged = localConfigs.filter(isConfigChanged).length;
 
+  const renderSecret = (config: ConfigItem) => (
+    <div className="space-y-1">
+      <input
+        type="password"
+        aria-label={config.description || config.key}
+        aria-describedby={`secret-${config.key}`}
+        autoComplete="new-password"
+        className="w-full dv-input rounded-md px-3 py-2 text-sm font-mono bg-white border border-slate-200 text-slate-700 focus-ring"
+        placeholder={config.configured ? SECRET_MASK : '请输入新值'}
+        value={config.value === SECRET_MASK ? '' : config.value}
+        onChange={e => handleChange(config.key, e.target.value || (config.configured ? SECRET_MASK : ''))}
+      />
+      <p id={`secret-${config.key}`} className="text-xs text-slate-600">
+        {config.configured ? '已配置（留空掩码不覆盖）' : '未配置'}
+      </p>
+    </div>
+  );
+
+  const renderSwitch = (config: ConfigItem) => (
+    <div className="flex items-center gap-3 h-[38px]">
+      <button
+        type="button"
+        role="switch"
+        aria-checked={config.value}
+        aria-label={config.description || config.key}
+        onClick={() => handleChange(config.key, !config.value)}
+        className={`w-11 h-6 rounded-full transition-colors relative border focus-ring ${
+          config.value ? 'bg-blue-600 border-blue-500' : 'bg-slate-200 border-slate-300'
+        }`}
+      >
+        <span className={`absolute top-0.5 w-[18px] h-[18px] bg-white rounded-full transition-all shadow ${config.value ? 'left-[22px]' : 'left-0.5'}`} />
+      </button>
+      <span className="text-xs text-slate-600">{config.value ? '已启用' : '已禁用'}</span>
+    </div>
+  );
+
   // Helper to render a single input row
   const renderInputRow = (config: ConfigItem, isFullWidth = false) => {
       // Logic for Visibility
@@ -174,7 +221,9 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
       // Input Component logic
       let inputComponent;
 
-      if (config.key === 'llm_backend') {
+      if (isSecret(config)) {
+          inputComponent = renderSecret(config);
+      } else if (config.key === 'llm_backend') {
           inputComponent = (
               <select 
                 className="w-full dv-input rounded-md px-3 py-2 text-sm font-mono bg-white border border-slate-200 text-slate-700 focus-ring"
@@ -197,19 +246,7 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
               </select>
           );
       } else if (config.type === 'bool') {
-          inputComponent = (
-            <div className="flex items-center gap-3 h-[38px]">
-                <button 
-                    onClick={() => handleChange(config.key, !config.value)}
-                    className={`w-11 h-6 rounded-full transition-colors relative border ${
-                    config.value ? 'bg-blue-600 border-blue-500' : 'bg-slate-200 border-slate-300'
-                    }`}
-                >
-                    <span className={`absolute top-0.5 w-4.5 h-4.5 bg-white rounded-full transition-all shadow ${config.value ? 'left-[22px]' : 'left-0.5'}`} />
-                </button>
-                <span className="text-xs text-slate-500 font-mono">{config.value ? '已启用' : '已禁用'}</span>
-            </div>
-          );
+          inputComponent = renderSwitch(config);
       } else if (config.type === 'list') {
          inputComponent = (
             <textarea
@@ -342,20 +379,7 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
                      <div className="text-[10px] text-slate-500 font-mono mt-1 bg-slate-100 inline-block px-1.5 py-0.5 rounded border border-slate-200">{config.key}</div>
                    </div>
                    <div className="col-span-8">
-                       {/* Reuse simplified logic for generic view inputs if needed, or stick to previous implementation */}
-                       {config.type === 'bool' ? (
-                            <div className="flex items-center gap-3 mt-1">
-                                <button 
-                                    onClick={() => handleChange(config.key, !config.value)}
-                                    className={`w-11 h-6 rounded-full transition-colors relative border ${
-                                        config.value ? 'bg-blue-600 border-blue-500' : 'bg-slate-200 border-slate-300'
-                                    }`}
-                                >
-                                    <span className={`absolute top-0.5 w-4.5 h-4.5 bg-white rounded-full transition-all shadow ${config.value ? 'left-[22px]' : 'left-0.5'}`} />
-                                </button>
-                                <span className="text-xs text-slate-500 font-mono">{config.value ? '已启用' : '已禁用'}</span>
-                            </div>
-                       ) : config.type === 'list' ? (
+                       {isSecret(config) ? renderSecret(config) : config.type === 'bool' ? renderSwitch(config) : config.type === 'list' ? (
                             <textarea
                                 className="w-full dv-input rounded-md px-3 py-2 text-sm font-mono min-h-[120px] bg-white border border-slate-200 text-slate-700 focus-ring"
                                 value={Array.isArray(config.value) ? config.value.join('\n') : config.value}
@@ -433,9 +457,9 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({ configs, onUpdate }) =
           </div>
         </div>
 
-        <div className="p-8">
+        <fieldset disabled={isSaving} className="p-8 min-w-0">
            {activeGroup === 'LLM' ? renderLLMGroup() : renderGenericGroup()}
-        </div>
+        </fieldset>
       </div>
     </div>
   );

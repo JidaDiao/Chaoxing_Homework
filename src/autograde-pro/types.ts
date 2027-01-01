@@ -1,5 +1,12 @@
 
+export interface CurrentUser {
+  username: string;
+  auth_disabled: boolean;
+}
+
 export interface ConfigItem {
+  is_secret?: boolean;
+  configured?: boolean;
   key: string;
   value: any;
   type: 'str' | 'int' | 'float' | 'bool' | 'list';
@@ -72,6 +79,8 @@ export interface ChaoxingAssignment {
   upload_status?: string | null;
   uploaded_at?: string | null;
   upload_error?: string | null;
+  manual_review_count?: number | null;
+  has_attachment_manual_review?: boolean | null;
 }
 
 export interface ChaoxingRefreshStatus {
@@ -110,13 +119,20 @@ export interface CrawlJobRequest {
   }
 }
 
-export interface DataStudentSummary {
+interface DataStudent {
   name: string;
+  student_id?: string | null;
+  has_attachment?: boolean;
+  needs_manual_review?: boolean;
+}
+
+export interface DataStudentSummary extends DataStudent {
+  attachment_count?: number;
   answer_count: number;
 }
 
-export interface DataStudentDetail {
-  name: string;
+export interface DataStudentDetail extends DataStudent {
+  attachments?: Array<{ name?: string; url?: string; type?: string }>;
   answers: Record<string, any>;
 }
 

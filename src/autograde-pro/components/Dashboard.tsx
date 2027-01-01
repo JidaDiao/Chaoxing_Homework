@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect } from 'react';
-import { ConfigItem, Task, TaskProgress } from '../types';
+import { ConfigItem, CurrentUser, Task, TaskProgress } from '../types';
 import { mockApi } from '../services/mockApi';
 import { ConfigPanel } from './ConfigPanel';
 import { TaskList } from './TaskList';
@@ -60,7 +60,12 @@ const TrendChart = () => (
   </div>
 );
 
-export const Dashboard: React.FC = () => {
+interface DashboardProps {
+  user: CurrentUser;
+  onLogout: () => void;
+}
+
+export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   const [configs, setConfigs] = useState<ConfigItem[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [taskHistory, setTaskHistory] = useState<Task[]>([]);
@@ -359,7 +364,12 @@ export const Dashboard: React.FC = () => {
               </div>
            </div>
            
-           <div className="flex items-center gap-2" />
+           <div className="flex items-center gap-3 shrink-0 ml-2">
+             <span className="max-w-[28vw] truncate text-sm text-slate-700" title={user.username}>
+               {user.auth_disabled ? '本机免登' : user.username}
+             </span>
+             <Button size="sm" variant="secondary" onClick={onLogout}>退出登录</Button>
+           </div>
         </header>
 
         {/* Scrollable Content */}
