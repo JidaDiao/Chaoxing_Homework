@@ -410,7 +410,12 @@ export const GradeHomeworkView: React.FC = () => {
                   inferredStatus === 'ungraded' ? 'text-amber-600' :
                   inferredStatus === 'pending' ? 'text-blue-600' : 'text-slate-500'
                 }
-                reviewBadge={needsReview(a) && <ManualReviewBadge count={a.manual_review_count} />}
+                reviewBadge={needsReview(a) && (
+                  <ManualReviewBadge
+                    hasAttachment={a.has_attachment_manual_review === true}
+                    count={a.manual_review_count}
+                  />
+                )}
                 statusBadge={<UploadStatusBadge status={a.upload_status} uploadedAt={a.uploaded_at} />}
                 isSelected={selection.has(a.id)}
                 onCheck={() => toggleAssignmentSelection(a)}
@@ -427,7 +432,10 @@ export const GradeHomeworkView: React.FC = () => {
           已选择 <span className="text-slate-900 font-bold">{selection.size}</span> 份作业
           {flagged.length > 0 && (
             <span className="ml-3">
-              <ManualReviewBadge count={reviewCount} />
+              <ManualReviewBadge
+                hasAttachment={flagged.some(a => a.has_attachment_manual_review === true)}
+                count={reviewCount}
+              />
               {flagged.length > 1 && reviewCount && <span className="text-xs text-amber-900"> 按人次统计</span>}
             </span>
           )}

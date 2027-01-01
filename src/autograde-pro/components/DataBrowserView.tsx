@@ -5,17 +5,30 @@ import { ManualReviewBadge, needsReview } from './ManualReviewBadge';
 import { Button } from './ui/Button';
 import { formatLocalTime } from '../utils/time';
 
-const hasReviewFlag = (student?: DataStudentSummary | DataStudentDetail) =>
-  student?.needs_manual_review || student?.has_attachment;
+const hasContent = (value: unknown) =>
+  (Array.isArray(value) ? value : [value]).some(part => String(part ?? '').trim().length > 0);
 
-const getReviewInfo = (detail: DataStudentDetail) => {
+// Legacy submissions may have flags or files only on individual answers.
+const normalizeDetail = (detail: DataStudentDetail): DataStudentDetail => {
   const answers = Object.values(detail.answers || {});
   const attachments = detail.attachments?.length ? detail.attachments
     : answers.flatMap(answer => Array.isArray(answer?.attachments) ? answer.attachments : []);
-  return {
-    flagged: hasReviewFlag(detail) || attachments.length > 0 || answers.some(hasReviewFlag),
-    names: attachments.map(file => file?.name || '未命名附件').join('、'),
-  };
+  const attached = (answer: any) => answer?.has_attachment === true || answer?.attachments?.length > 0;
+  const hasBody = (answer: any) => hasContent(answer?.text) || hasContent(answer?.images);
+  const hasAnswerFiles = answers.some(attached);
+  const hasAttachment = detail.has_attachment ?? (hasAnswerFiles || attachments.length > 0);
+  let needsManualReview = detail.needs_manual_review;
+  if (needsManualReview === undefined) {
+    needsManualReview = answers.some(answer => answer?.needs_manual_review === undefined
+      ? attached(answer) && !hasBody(answer)
+      : answer.needs_manual_review === true);
+    // Some older payloads store files only at the student level.
+    if (!hasAnswerFiles && hasAttachment && !answers.some(hasBody)
+        && answers.every(answer => answer?.needs_manual_review === undefined)) {
+      needsManualReview = true;
+    }
+  }
+  return { ...detail, attachments, has_attachment: hasAttachment, needs_manual_review: needsManualReview };
 };
 
 export const DataBrowserView: React.FC = () => {
@@ -25,6 +38,7 @@ export const DataBrowserView: React.FC = () => {
   const [students, setStudents] = useState<DataStudentSummary[]>([]);
   const [studentDetail, setStudentDetail] = useState<DataStudentDetail | null>(null);
 
+  const [savingStudent, setSavingStudent] = useState(false);
   const [detailError, setDetailError] = useState(false);
   const [detailRevision, setDetailRevision] = useState(0);
 
@@ -132,23 +146,28 @@ export const DataBrowserView: React.FC = () => {
     setAssignmentPayloadJson('');
   }, [activeAssignmentId]);
 
+  const applyStudentDetail = (data: DataStudentDetail) => {
+    const detail = normalizeDetail(data);
+    setStudentDetail(detail);
+    setStudentDraftName(detail.name);
+    setStudentDraftJson(JSON.stringify(detail.answers, null, 2));
+    setStudents(items => items.map(item => item.name === activeStudentName ? {
+      ...item,
+      name: detail.name,
+      student_id: detail.student_id ?? item.student_id,
+      answer_count: Object.keys(detail.answers || {}).length,
+      has_attachment: detail.has_attachment,
+      needs_manual_review: detail.needs_manual_review,
+    } : item));
+  };
+
   useEffect(() => {
     setStudentDetail(null);
     setDetailError(false);
     if (!activeAssignmentId || !activeStudentName) return;
     let cancelled = false;
     mockApi.dataGetStudentDetail(activeAssignmentId, activeStudentName).then(data => {
-      if (cancelled) return;
-      setStudentDetail(data);
-      setStudentDraftName(data.name);
-      setStudentDraftJson(JSON.stringify(data.answers, null, 2));
-      // Older summaries may omit flags that are only present on individual answers.
-      const { flagged } = getReviewInfo(data);
-      setStudents(items => items.map(item => item.name === activeStudentName ? {
-        ...item,
-        student_id: data.student_id || item.student_id,
-        needs_manual_review: item.needs_manual_review || flagged,
-      } : item));
+      if (!cancelled) applyStudentDetail(data);
     }).catch(() => {
       if (!cancelled) setDetailError(true);
     });
@@ -255,7 +274,7 @@ export const DataBrowserView: React.FC = () => {
   };
 
   const handleSaveStudent = async () => {
-    if (!activeAssignmentId || !activeStudentName) return;
+    if (savingStudent || !activeAssignmentId || !activeStudentName) return;
     let parsed: Record<string, any>;
     try {
       parsed = JSON.parse(studentDraftJson);
@@ -267,11 +286,19 @@ export const DataBrowserView: React.FC = () => {
       name: studentDraftName && studentDraftName !== activeStudentName ? studentDraftName : undefined,
       answers: parsed,
     };
-    const updated = await mockApi.dataUpdateStudent(activeAssignmentId, activeStudentName, payload);
-    await loadStudents(activeAssignmentId);
-    const nextName = updated.name || studentDraftName || activeStudentName;
-    setActiveStudentName(nextName);
-    if (nextName === activeStudentName) setDetailRevision(n => n + 1);
+    setSavingStudent(true);
+    try {
+      const updated = await mockApi.dataUpdateStudent(activeAssignmentId, activeStudentName, payload);
+      applyStudentDetail(updated);
+      setActiveStudentName(updated.name);
+      await loadAssignments(activeClassId).catch(() => {
+        alert('学生作业已保存，作业核验人数刷新失败，请重新选择班级。');
+      });
+    } catch {
+      alert('学生作业保存失败，请重试。');
+    } finally {
+      setSavingStudent(false);
+    }
   };
 
   const handleDeleteCourse = async () => {
@@ -321,7 +348,6 @@ export const DataBrowserView: React.FC = () => {
   };
 
   const activeStudent = students.find(item => item.name === activeStudentName);
-  const reviewInfo = useMemo(() => studentDetail && getReviewInfo(studentDetail), [studentDetail]);
   const showStudentPanel = !!activeStudentName && studentDetail?.name === activeStudentName;
   const showAssignmentPanel = !!activeAssignmentId && !activeStudentName;
   const showClassPanel = !!activeClassId && !activeAssignmentId;
@@ -339,7 +365,7 @@ export const DataBrowserView: React.FC = () => {
         </Button>
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,420px)_minmax(0,1fr)] gap-6 min-h-0">
+      <fieldset disabled={savingStudent} className="grid grid-cols-1 xl:grid-cols-[minmax(0,420px)_minmax(0,1fr)] gap-6 min-h-0 min-w-0">
         <div className="flex flex-col gap-4 min-h-0">
         <SelectionColumn title="课程列表" count={courses.length} className="min-h-[220px] max-h-[300px]">
           {courses.map((course) => (
@@ -380,7 +406,12 @@ export const DataBrowserView: React.FC = () => {
                   ? item.status
                   : (item.pending_count === 0 ? 'graded' : 'ungraded')
               } ${item.pending_count !== undefined ? `· 未批阅 ${item.pending_count}` : ''}`}
-              badge={needsReview(item) && <ManualReviewBadge count={item.manual_review_count} />}
+              badge={needsReview(item) && (
+                <ManualReviewBadge
+                  hasAttachment={item.has_attachment_manual_review === true}
+                  count={item.manual_review_count}
+                />
+              )}
               isActive={activeAssignmentId === item.id}
               onClick={() => setActiveAssignmentId(item.id)}
             />
@@ -398,7 +429,9 @@ export const DataBrowserView: React.FC = () => {
               key={item.name}
               title={item.name}
               subtitle={`${item.student_id ? '学号 ' + item.student_id + ' · ' : ''}作答题数: ${item.answer_count}`}
-              badge={hasReviewFlag(item) && <ManualReviewBadge />}
+              badge={item.needs_manual_review === true && (
+                <ManualReviewBadge hasAttachment={item.has_attachment === true} />
+              )}
               isActive={activeStudentName === item.name}
               onClick={() => setActiveStudentName(item.name)}
             />
@@ -414,15 +447,19 @@ export const DataBrowserView: React.FC = () => {
                 <div className="text-xs text-slate-600">
                   {activeStudentName}{activeStudent?.student_id && ` · 学号 ${activeStudent.student_id}`}
                 </div>
-                {(reviewInfo?.flagged || hasReviewFlag(activeStudent)) && <ManualReviewBadge />}
+                {studentDetail.needs_manual_review === true && (
+                  <ManualReviewBadge hasAttachment={studentDetail.has_attachment === true} />
+                )}
               </div>
               <div className="flex gap-2">
                 <Button variant="danger" onClick={handleDeleteStudent}>删除学生</Button>
-                <Button variant="primary" onClick={handleSaveStudent}>保存修改</Button>
+                <Button variant="primary" isLoading={savingStudent} onClick={handleSaveStudent}>保存修改</Button>
               </div>
             </div>
-            {reviewInfo?.names && (
-              <p className="text-sm text-slate-700 break-all">附件列表 · {reviewInfo.names}</p>
+            {studentDetail.attachments?.length > 0 && (
+              <p className="text-sm text-slate-700 break-all">
+                附件列表 · {studentDetail.attachments.map(file => file?.name || '未命名附件').join('、')}
+              </p>
             )}
             <div className="grid grid-cols-12 gap-4">
               <div className="col-span-4">
@@ -542,7 +579,7 @@ export const DataBrowserView: React.FC = () => {
           </div>
         )}
       </div>
-    </div>
+    </fieldset>
 
       <div className="text-[10px] text-slate-600 flex items-center justify-between">
         <span>课程 {courses.length} · 班级 {classes.length} · 作业 {assignments.length} · 学生 {students.length}</span>
