@@ -1,7 +1,7 @@
-
 import React, { useState, useEffect, useRef } from 'react';
 import { api } from '../services/api';
 import { ChaoxingCourse, ChaoxingClass, ChaoxingAssignment, ChaoxingRefreshStatus, CrawlJob, CrawlItem } from '../types';
+import { RubricReviewPanel } from './RubricReviewPanel';
 import { Button } from './ui/Button';
 import { ProgressBar } from './ui/ProgressBar';
 import { formatLocalTime } from '../utils/time';
@@ -470,19 +470,7 @@ const DataSelector: React.FC<{
     }
   };
 
-  const handleStartGrade = async () => {
-    if (selectedAssignmentIds.size !== 1) {
-      alert('请选择 1 份作业进行自动批改');
-      return;
-    }
-    const [assignmentId] = Array.from(selectedAssignmentIds) as string[];
-    try {
-      await api.createTask('grade', assignmentId);
-      alert('批改任务已创建，请切换至【任务管理】查看进度');
-    } catch (e: any) {
-      alert(e.message || '创建失败');
-    }
-  };
+  const [reviewId, setReviewId] = useState<string>();
 
   const handleRefresh = async () => {
     if (refreshing) {
@@ -643,11 +631,16 @@ const DataSelector: React.FC<{
           <Button
              variant="primary"
              disabled={selectedAssignmentIds.size !== 1}
-             onClick={handleStartGrade}
+             onClick={() => setReviewId(Array.from<string>(selectedAssignmentIds)[0])}
              className="px-8"
           >
              开始批改
           </Button>
+          {reviewId && <RubricReviewPanel assignmentId={reviewId} onClose={() => setReviewId(undefined)}
+            onCreated={() => {
+              setReviewId(undefined);
+              alert('批改任务已创建，请切换至【任务管理】查看进度');
+            }} />}
         </div>
       </div>
     </div>

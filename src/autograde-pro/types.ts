@@ -285,6 +285,7 @@ export interface AssignmentScoreSummary {
 }
 
 export interface StudentScoreItem {
+  question_scores?: Record<string, QuestionScore> | null;
   name: string;
   student_id?: string | null;
   original_score?: number | null;
@@ -353,3 +354,80 @@ export interface StorageCleanupResult {
   items: StorageCleanupItem[];
   stats_after: StorageStats;
 }
+
+export type GradingMode = 'standard' | 'skipped_full_credit' | 'skipped_redistribute';
+export interface QuestionScore {
+  score: number;
+  max_score: number;
+  grading_mode: GradingMode;
+  matched_items: string[];
+  deductions: string[];
+  reason: string;
+}
+
+export interface QuestionRubric {
+  max_score: number;
+  grading_mode: GradingMode;
+  items: { description: string; points: number }[];
+  accepted_variants: string[];
+  deduction_rules: string[];
+}
+
+export interface CommonPattern {
+  id: string;
+  qid: string;
+  type: 'suspected_oral_rule' | 'acceptable_variant' | 'common_mistake' | 'stem_ref_conflict';
+  description: string;
+  affected_count: number;
+  affected_ratio: number;
+  suggestion: string;
+  decision: 'pending' | 'accepted' | 'rejected';
+}
+
+export interface QuestionStats {
+  blank_rate: number;
+  abnormal_blank: boolean;
+  image_only_rate: number;
+  format_deviation: boolean;
+  conflicts: string[];
+  frequent_answers: { text: string; count: number }[];
+}
+export interface Precheck {
+  student_count: number;
+  question_order: string[];
+  questions: Record<string, QuestionStats>;
+}
+
+export interface RubricStatus {
+  status: 'none' | 'draft' | 'locked' | 'reusable';
+  rubric_id: string | null;
+  reusable_id: string | null;
+}
+
+export interface RubricResponse {
+  id: string | null;
+  assignment_id: string;
+  course_id: string;
+  title: string;
+  question_fingerprint: string;
+  status: 'none' | 'draft' | 'locked';
+  precheck: Precheck;
+  parallel: { id: string; assignment_id: string; class_name: string; title: string; precheck: Precheck }[];
+  oral_rule_alert: string[];
+  teacher_note?: string;
+  question_notes?: Record<string, string>;
+  rubric?: { questions: Record<string, QuestionRubric> };
+  common_patterns?: CommonPattern[];
+  source_rubric_id?: string;
+  updated_at?: string;
+}
+
+export interface RubricNotes {
+  teacher_note?: string;
+  question_notes?: Record<string, string>;
+  expected_updated_at?: string;
+}
+export type RubricUpdate = RubricNotes & {
+  accept_patterns: string[];
+  reject_patterns: string[];
+} & ({ regenerate: true; rubric?: never } | { rubric: RubricResponse['rubric']; regenerate?: never });

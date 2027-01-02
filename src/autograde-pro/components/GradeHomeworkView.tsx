@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AssignmentPlagiarismReview, ChaoxingAssignment, ChaoxingClass, ChaoxingCourse, PlagiarismPenalty } from '../types';
-import { api } from '../services/api';
+import type { RubricStatus } from '../types';
+import { RubricReviewPanel } from './RubricReviewPanel';
+import { RubricStatusBadge } from './RubricStatusBadge';
+import { api, UnauthorizedError } from '../services/api';
 import { ManualReviewBadge, needsReview } from './ManualReviewBadge';
 import { Button } from './ui/Button';
 import { ScoreReviewPanel } from './ScoreReviewPanel';
@@ -114,23 +117,66 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
     };
   }, [activeClassId]);
 
-  const handleStartGrade = async () => {
-    if (selection.size === 0) {
-      alert('请选择作业进行自动批改');
+  const [autoApprove, setAutoApprove] = useState(() => {
+    try { return localStorage.getItem('autograde.autoApprove') === 'true'; } catch { return false; }
+  });
+  const [generating, setGenerating] = useState(new Set<string>());
+  const [starting, setStarting] = useState(false);
+  const [badges, setBadges] = useState<Record<string, RubricStatus>>({});
+  const [badgeError, setBadgeError] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [queue, setQueue] = useState<{ rows: ChaoxingAssignment[]; index: number; created: number; failed: number }>();
+  const current = queue?.rows[queue.index];
+
+  useEffect(() => {
+    if (!assignments.length) return;
+    const controller = new AbortController();
+    setBadgeError(false);
+    api.rubricStatuses(assignments.map(a => a.id), controller.signal).then(states => {
+      if (!controller.signal.aborted) setBadges(previous => ({ ...previous, ...states }));
+    }).catch(e => {
+      if (!controller.signal.aborted && !(e instanceof UnauthorizedError)) setBadgeError(true);
+    });
+    return () => controller.abort();
+  }, [assignments, reload]);
+
+  function finishReview(created: boolean) {
+    const count = queue.created + Number(created);
+    const index = queue.index + Number(created);
+    if (created && index < queue.rows.length) {
+      setQueue({ ...queue, index, created: count });
       return;
     }
+    setQueue(undefined);
+    void refreshAssignments();
+    if (count || queue.failed || queue.rows.length > 1) {
+      alert(`已创建 ${count} 份，剩余 ${queue.rows.length - index} 份未确认，创建失败 ${queue.failed} 份`);
+    }
+  }
+
+  const handleStartGrade = async () => {
+    if (!selection.size || starting) return;
+    setStarting(true);
     try {
-      const results = await Promise.allSettled(
-        selectedIds.map(id => api.createTask('grade', id))
-      );
-      const failed = results.filter(r => r.status === 'rejected');
-      if (failed.length > 0) {
-        alert(`部分任务创建失败：${failed.length}/${selectedIds.length}`);
-      } else {
-        alert('批改任务已创建，请前往【任务管理】查看进度');
+      // Recheck the entire selection, including assignments from other classes.
+      const states = autoApprove ? {} : await api.rubricStatuses(selectedIds);
+      const immediate = selected.filter(a => autoApprove || states[a.id]?.status === 'locked');
+      const rows = autoApprove ? [] : selected.filter(a => states[a.id]?.status !== 'locked');
+      const results = await Promise.allSettled(immediate.map(a => api.createTask('grade', a.id,
+        autoApprove ? { auto_approve: true } : { rubric_id: states[a.id].rubric_id })));
+      const failures = results.flatMap((result, i) => result.status === 'rejected'
+        ? [immediate[i].name + ' · ' + result.reason.message] : []);
+      const created = immediate.length - failures.length;
+      if (failures.length) alert(`已创建 ${created} 份，创建失败 ${failures.length} 份\n${failures.join('\n')}`);
+      if (rows.length) setQueue({ rows, index: 0, created, failed: failures.length });
+      else {
+        if (!failures.length) alert('批改任务已创建，请前往【任务管理】查看进度');
+        setReload(n => n + 1);
       }
-    } catch (e: any) {
-      alert(e.message || '创建失败');
+    } catch (e) {
+      if (!(e instanceof UnauthorizedError)) alert('读取批改标准失败，请重试。' + e.message);
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -143,11 +189,14 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
     });
   };
 
+  const classRef = React.useRef(activeClassId);
+  useEffect(() => { classRef.current = activeClassId; }, [activeClassId]);
+
   const refreshAssignments = async () => {
     if (!activeClassId) return;
     try {
       const data = await api.dataGetAssignments(activeClassId);
-      applyAssignments(data);
+      if (classRef.current === activeClassId) applyAssignments(data);
     } catch (e) {
       console.error(e);
     }
@@ -367,6 +416,18 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
 
   return (
     <div className="md:h-full flex flex-col max-w-[1600px] mx-auto md:p-4 gap-6">
+      {current && <RubricReviewPanel key={current.id} assignmentId={current.id}
+        className={classes.find(c => c.id === current.class_id)?.name} position={queue.index + 1} total={queue.rows.length}
+        onGenerating={busy => {
+          setGenerating(previous => {
+            const next = new Set(previous);
+            if (busy) next.add(current.id);
+            else next.delete(current.id);
+            return next;
+          });
+          if (!busy) setReload(n => n + 1);
+        }}
+        onClose={() => finishReview(false)} onCreated={() => finishReview(true)} />}
       <div className="gb-card p-6 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-gradient-to-r from-white to-slate-50">
         <div>
           <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
@@ -377,7 +438,7 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
         </div>
       </div>
 
-      <div className="flex-1 grid grid-cols-1 md:grid-cols-3 gap-4 md:min-h-[250px] auto-rows-[16rem] md:auto-rows-fr">
+      <div className="flex-1 grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.5fr)] xl:grid-cols-3 gap-4 md:min-h-[250px] auto-rows-[16rem] md:auto-rows-fr">
         <SelectionColumn title="课程列表" count={courses.length} showSelectAll={false}>
           {courses.map(c => (
             <SelectionItem
@@ -435,6 +496,9 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
                     inferredStatus === 'ungraded' ? 'text-amber-600' :
                     inferredStatus === 'pending' ? 'text-blue-600' : 'text-slate-500'
                   }
+                  rubricBadge={badges[a.id] && (inferredStatus !== 'graded' || badges[a.id].rubric_id) &&
+                    <RubricStatusBadge title={a.name} status={generating.has(a.id) ? 'generating' : badges[a.id].status}
+                      onOpen={() => !starting && !generating.has(a.id) && setQueue({ rows: [a], index: 0, created: 0, failed: 0 })} />}
                   reviewBadge={needsReview(a) && (
                     <ManualReviewBadge
                       hasAttachment={a.has_attachment_manual_review === true}
@@ -449,7 +513,7 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
                 />
                 {inferredStatus === 'graded' && (
                   <Button size="sm" variant="ghost" className="ml-4 max-md:min-h-11"
-                    disabled={isUploading} onClick={() => setScoreAssignmentId(a.id)}>
+                    disabled={isUploading || starting} onClick={() => setScoreAssignmentId(a.id)}>
                     <span className="text-primary">成绩分布与微调</span>
                   </Button>
                 )}
@@ -462,6 +526,10 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
       <div className="min-h-16 py-2 gb-card flex flex-wrap gap-2 items-center justify-between px-6 bg-white border-t border-slate-200 shadow-sm">
         <div className="text-sm text-slate-600">
           已选择 <span className="text-slate-900 font-bold">{selection.size}</span> 份作业
+          {badgeError && <Button variant="ghost" size="xs" onClick={() => setReload(n => n + 1)}>标准状态读取失败，重试</Button>}
+          {!!selection.size && !autoApprove && selectedIds.every(id => badges[id]) && <p className="text-xs text-slate-600">
+            {selectedIds.filter(id => badges[id].status !== 'locked').length} 份需先确认标准 · {selectedIds.filter(id => badges[id].status !== 'locked' && badges[id].reusable_id).length} 份可复用
+          </p>}
           {flagged.length > 0 && (
             <span className="ml-3">
               <ManualReviewBadge
@@ -478,6 +546,19 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
           )}
         </div>
         <div className="flex flex-wrap items-center gap-3">
+          <div className="max-md:w-full">
+            <label className="flex gap-2 items-center text-xs text-slate-700 max-md:min-h-11">
+              <input type="checkbox" className="w-4 h-4 accent-blue-600" checked={autoApprove} disabled={starting}
+                aria-describedby={autoApprove ? 'auto-hint' : undefined} onChange={e => {
+                  setAutoApprove(e.target.checked);
+                  try { localStorage.setItem('autograde.autoApprove', String(e.target.checked)); } catch { /* Tab only. */ }
+                }} />
+              跳过确认，直接全自动批改
+            </label>
+            {autoApprove && <p id="auto-hint" className="mt-1 text-[11px] leading-4 text-amber-800 md:max-w-[19rem]">
+              等价写法等低风险共性自动采纳。疑似口头免做只预警，仍按原题评分。
+            </p>}
+          </div>
           <label className="hidden md:flex items-center gap-2 text-xs text-slate-600">
             <input
               type="checkbox"
@@ -488,7 +569,7 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
           </label>
           <Button
             variant="secondary"
-            disabled={!canUpload}
+            disabled={!canUpload || starting}
             onClick={handleUploadTemplate}
             className="px-6"
             isLoading={isUploading}
@@ -499,11 +580,12 @@ export const GradeHomeworkView: React.FC<Pick<React.ComponentProps<typeof ScoreR
           </Button>
           <Button
             variant="primary"
-            disabled={selection.size === 0}
+            disabled={!selection.size || isUploading || selectedIds.some(id => generating.has(id))}
+            isLoading={starting}
             onClick={handleStartGrade}
             className="px-8"
           >
-            开始批改
+            {autoApprove ? '全自动批改' : '开始批改'}
           </Button>
         </div>
       </div>
@@ -843,10 +925,11 @@ const SelectionItem: React.FC<{
   statusColor?: string;
   statusBadge?: React.ReactNode;
   reviewBadge?: React.ReactNode;
+  rubricBadge?: React.ReactNode;
   onClick: () => void;
   onCheck?: () => void;
   showCheckbox?: boolean;
-}> = ({ title, subtitle, isActive, isSelected = false, statusColor, statusBadge, reviewBadge, onClick, onCheck, showCheckbox = false }) => (
+}> = ({ title, subtitle, isActive, isSelected = false, statusColor, statusBadge, reviewBadge, rubricBadge, onClick, onCheck, showCheckbox = false }) => (
   <div
     className={`
       flex items-center gap-3 p-3 rounded cursor-pointer transition-all border
@@ -875,7 +958,7 @@ const SelectionItem: React.FC<{
     <div className="flex-1 min-w-0">
       <div className={`text-sm font-medium truncate ${isActive ? 'text-blue-700' : 'text-slate-700'}`}>{title}</div>
       {subtitle && <div className={`text-xs truncate mt-0.5 ${statusColor || 'text-slate-500'}`}>{subtitle}</div>}
-      {reviewBadge}
+      {(reviewBadge || rubricBadge) && <div className="mt-1 flex flex-wrap gap-1.5">{reviewBadge}{rubricBadge}</div>}
     </div>
     {statusBadge ? <div className="shrink-0">{statusBadge}</div> : null}
     {isActive && <div className="w-1.5 h-1.5 rounded-full bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.35)]"></div>}

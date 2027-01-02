@@ -2,6 +2,7 @@
 import { CurrentUser, ConfigItem, Task, LogMessage, ChaoxingCourse, ChaoxingClass, ChaoxingAssignment, ChaoxingRefreshStatus, TaskResult, CrawlJob, CrawlJobRequest, CrawlItem, TaskProgress, DataStudentSummary, DataStudentDetail, PlagiarismPenalty, PlagiarismReviewDecision, PlagiarismReviewResponse, PlagiarismReviewListItem, PlagiarismReviewDetail } from '../types';
 
 import type {
+  RubricResponse, RubricNotes, RubricStatus, RubricUpdate,
   AssignmentScoresResponse, DashboardMetrics, ScoreOverride, StorageCleanupRequest,
   StorageCleanupResult, StorageStats, TrendDays,
 } from '../types';
@@ -40,6 +41,12 @@ const setToken = (token: string | null) => {
 
 export class UnauthorizedError extends Error {}
 
+export class RubricValidationError extends Error {
+  constructor(message: string, readonly questions: Record<string, string>) {
+    super(message);
+  }
+}
+
 const request = async (path: string, init: RequestInit = {}) => {
   const version = sessionVersion;
   const token = getToken();
@@ -63,6 +70,14 @@ const handleResponse = async (res: Response) => {
     const err = await res.json().catch(() => ({}));
     if (res.status === 403) throw new Error('权限不足，请联系管理员。');
     const detail = Array.isArray(err.detail) ? err.detail.map((item: { msg: string }) => item.msg).join('、') : err.detail;
+    if (res.status === 422 && Array.isArray(err.detail) && res.url.includes('/rubric')) {
+      const questions: Record<string, string> = {};
+      for (const { loc, msg } of err.detail) {
+        const index = loc?.indexOf('questions') ?? -1;
+        if (index >= 0 && loc[index + 1]) questions[loc[index + 1]] = msg;
+      }
+      throw new RubricValidationError(detail, questions);
+    }
     throw new Error(detail || err.message || `API 错误: ${res.status}`);
   }
   return res.json();
@@ -79,7 +94,31 @@ const flattenConfigGroups = (data: unknown): ConfigItem[] => {
   return Object.values(groups).flat();
 };
 
+const rubricPath = (id: string) => `/assignments/${encodeURIComponent(id)}/rubric`;
+
 export const api = {
+  async rubricStatuses(ids: string[], signal?: AbortSignal): Promise<Record<string, RubricStatus>> {
+    const batches = [];
+    for (let i = 0; i < ids.length; i += 100) {
+      const query = new URLSearchParams();
+      ids.slice(i, i + 100).forEach(id => query.append('assignment_ids', id));
+      batches.push(request(`/assignments/rubric-statuses?${query}`, { signal, cache: 'no-store' }).then(handleResponse));
+    }
+    return Object.assign({}, ...await Promise.all(batches));
+  },
+
+  getRubric: (id: string, signal: AbortSignal): Promise<RubricResponse> =>
+    request(rubricPath(id), { signal, cache: 'no-store' }).then(handleResponse),
+
+  prepareRubric: (id: string, body: RubricNotes & { reuse_from?: string }): Promise<RubricResponse> =>
+    request(rubricPath(id) + '/prepare', { method: 'POST', body: JSON.stringify(body) }).then(handleResponse),
+
+  updateRubric: (id: string, body: RubricUpdate): Promise<RubricResponse> =>
+    request(rubricPath(id), { method: 'PUT', body: JSON.stringify(body) }).then(handleResponse),
+
+  transitionRubric: (id: string, action: 'lock' | 'unlock', expected_updated_at: string): Promise<RubricResponse> =>
+    request(rubricPath(id) + '/' + action, { method: 'POST', body: JSON.stringify({ expected_updated_at }) }).then(handleResponse),
+
   // --- Auth ---
   setUnauthorizedHandler: (handler?: () => void) => {
     unauthorizedHandler = handler;
@@ -178,10 +217,10 @@ export const api = {
     return await request(`/tasks${suffix}`).then(handleResponse);
   },
 
-  createTask: async (type: 'crawl' | 'grade', assignmentId?: string) => {
-    return await request('/tasks', {
+  createTask: async (type: 'crawl' | 'grade', assignmentId?: string, options?: { auto_approve?: boolean; rubric_id?: string }) => {
+    return await request('/tasks/', {
       method: 'POST',
-      body: JSON.stringify({ type, assignment_id: assignmentId || undefined })
+      body: JSON.stringify({ type, assignment_id: assignmentId || undefined, ...options })
     }).then(handleResponse);
   },
 
@@ -452,8 +491,8 @@ export const api = {
     return res.blob();
   },
 
-  dataGetAssignmentPayload: async (assignmentId: string): Promise<{ payload: Record<string, any> }> => {
-     return await request(`/data/assignments/${assignmentId}/payload`).then(handleResponse);
+  dataGetAssignmentPayload: async (assignmentId: string, signal?: AbortSignal): Promise<{ payload: Record<string, any> }> => {
+     return await request(`/data/assignments/${encodeURIComponent(assignmentId)}/payload`, { signal }).then(handleResponse);
   },
 
   dataGetStudents: async (assignmentId: string): Promise<DataStudentSummary[]> => {

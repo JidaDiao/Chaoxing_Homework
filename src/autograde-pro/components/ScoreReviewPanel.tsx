@@ -66,6 +66,7 @@ export function ScoreReviewPanel({ assignmentId, onBack, onSaved, onEditState }:
   const [scores, setScores] = useState<AssignmentScoresResponse>();
   const [revision, setRevision] = useState(0);
   const [drafts, setDrafts] = useState(new Map<string, Draft>());
+  const [expanded, setExpanded] = useState(new Set<string>());
   const [filter, setFilter] = useState<Filter>('全部');
   const [query, setQuery] = useState('');
   const [saving, setSaving] = useState(false);
@@ -137,6 +138,9 @@ export function ScoreReviewPanel({ assignmentId, onBack, onSaved, onEditState }:
   const visible = scores?.students.filter(s => matches(s, filter) &&
     (s.name.toLowerCase().includes(search) || s.student_id?.toLowerCase().includes(search))) ?? [];
 
+  const detailed = visible.filter(s => Object.keys(s.question_scores ?? {}).length > 0);
+  const allExpanded = detailed.length > 0 && detailed.every(s => expanded.has(s.name));
+
   return (
     <section className="dv-card max-w-[1500px] mx-auto p-4 md:p-6 space-y-4" aria-label="成绩分布与微调">
       <div className="flex flex-wrap justify-between items-center gap-3">
@@ -162,9 +166,18 @@ export function ScoreReviewPanel({ assignmentId, onBack, onSaved, onEditState }:
             <input className="dv-input rounded px-3 py-2 text-sm w-full md:w-52" type="search"
               aria-label="搜索姓名或学号" placeholder="搜索姓名或学号" value={query} onChange={e => setQuery(e.target.value)} />
           </div>
-          <div className="sticky top-0 z-10 bg-white py-2 space-y-2 border-b text-sm">
+          <div className="sticky -top-4 md:-top-6 z-10 bg-white py-2 space-y-2 border-b text-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-muted">显示 {visible.length} 人 · 待人工核验 {scores.summary.manual_review_count} 人</span>
+              {!!detailed.length && <Button size="sm" variant="ghost" className="max-md:min-h-11" aria-pressed={allExpanded}
+                onClick={() => {
+                  const next = new Set(expanded);
+                  for (const row of detailed) {
+                    if (allExpanded) next.delete(row.name);
+                    else next.add(row.name);
+                  }
+                  setExpanded(next);
+                }}>{allExpanded ? '收起' : '展开'}全部逐题明细</Button>}
               <Button size="sm" disabled={!drafts.size} isLoading={saving} onClick={() => save([...drafts])}>
                 保存全部修改（{drafts.size}）
               </Button>
@@ -174,14 +187,17 @@ export function ScoreReviewPanel({ assignmentId, onBack, onSaved, onEditState }:
           </div>
           {!visible.length && <p role="status" className="text-muted">没有符合条件的学生。</p>}
           <fieldset className="divide-y min-w-0" disabled={saving}>
-            {visible.map(s => {
+            {visible.map((s, i) => {
+              const questionCount = Object.keys(s.question_scores ?? {}).length;
+              const open = expanded.has(s.name);
+              const detailId = 'question-scores-' + i;
               const draft = drafts.get(s.name);
               const values = draft ?? initial(s);
               const invalid = !!draft && !valid(draft);
               const tags = new Set<string>(s.anomalies);
               if (s.needs_manual_review) tags.add('needs_manual_review');
               return (
-                <div key={s.name} className="grid gap-3 py-4 xl:grid-cols-[minmax(0,1fr)_8rem_minmax(12rem,1fr)_auto] items-center text-sm">
+                <div key={s.name} className="grid grid-cols-1 gap-3 py-4 xl:grid-cols-[minmax(0,1fr)_8rem_minmax(12rem,1fr)_auto] items-center text-sm">
                   <div>
                     <div className="flex items-center flex-wrap gap-2 break-all">
                       <strong>{s.name}</strong><span className="text-muted">{s.student_id}</span>
@@ -193,7 +209,20 @@ export function ScoreReviewPanel({ assignmentId, onBack, onSaved, onEditState }:
                       原始分 {s.original_score ?? '—'} · 归一化分 {s.normalized_score ?? '—'} · 人工微调分 {s.manual_score ?? '—'}
                       <strong className="ml-2 text-primary">最终生效分 {s.final_score ?? '—'}</strong>
                     </p>
+                    {!!questionCount && <Button size="sm" variant="ghost" className="max-md:min-h-11" aria-expanded={open}
+                      aria-controls={detailId} onClick={() => {
+                        const next = new Set(expanded);
+                        if (open) next.delete(s.name);
+                        else next.add(s.name);
+                        setExpanded(next);
+                      }}>
+                      <svg className={'w-4 h-4 mr-1 ' + (open ? 'rotate-90' : '')} viewBox="0 0 20 20" aria-hidden="true">
+                        <path d="M7 4l6 6-6 6" fill="none" stroke="currentColor" strokeWidth="2" />
+                      </svg>
+                      逐题明细 · {questionCount} 题{s.is_manual_override && '（AI 判分，已人工微调总分）'}
+                    </Button>}
                   </div>
+                  {!!questionCount && open && <ScoreDetails student={s} id={detailId} />}
                   <label className="text-xs text-muted">调整分数
                     <input type="number" min="0" max="100" step="any" aria-label={`${s.name} 调整分数`}
                       aria-invalid={invalid} className="dv-input block w-full p-2 mt-1 rounded text-sm aria-invalid:border-rose-600"
@@ -218,4 +247,32 @@ export function ScoreReviewPanel({ assignmentId, onBack, onSaved, onEditState }:
         </>}
     </section>
   );
+}
+
+function ScoreDetails({ student, id }: { student: StudentScoreItem; id: string }) {
+  const [showAll, setShowAll] = useState(false);
+  const entries = Object.entries(student.question_scores).sort(([a], [b]) => a.localeCompare(b, 'zh-CN', { numeric: true }));
+  const total = Number(entries.reduce((sum, [, q]) => sum + q.score, 0).toFixed(2));
+  const redistributed = entries.some(([, q]) => q.grading_mode === 'skipped_redistribute');
+  return <div id={id} className="xl:order-last xl:col-span-4 scroll-mt-28 md:scroll-mt-16 min-w-0 rounded-lg border border-slate-200 bg-slate-50/60 divide-y [overflow-wrap:anywhere]">
+    {entries.slice(0, showAll ? entries.length : 6).map(([key, q]) =>
+      <div key={key} className="grid grid-cols-2 md:grid-cols-[5rem_6.5rem_minmax(0,1fr)] gap-2 p-3">
+        <strong>{key}</strong>
+        <span className={`text-right md:text-left font-semibold tabular-nums ${q.score === q.max_score ? 'text-emerald-700' : !q.score ? 'text-rose-700' : 'text-slate-900'}`}>
+          {q.score} <span className="text-slate-600 font-normal">/ {q.max_score}</span>
+        </span>
+        <div className="col-span-2 md:col-span-1 flex flex-wrap gap-1 text-xs leading-5">
+          {q.grading_mode !== 'standard' && <span className="rounded bg-slate-200 text-slate-800 px-2">免做 · {q.grading_mode === 'skipped_full_credit' ? '给满分' : '重分配'}</span>}
+          {q.matched_items.map((v, i) => <span key={'hit' + i} className="rounded border border-emerald-100 bg-emerald-50 text-emerald-800 px-2">✓ {v}</span>)}
+          {q.deductions.map((v, i) => <span key={'miss' + i} className="rounded border border-rose-100 bg-rose-50 text-rose-800 px-2">− {v}</span>)}
+          <p className="w-full text-slate-600">{q.reason}</p>
+        </div>
+      </div>)}
+    {entries.length > 6 && <Button variant="ghost" size="sm" className="max-md:min-h-11" onClick={() => setShowAll(!showAll)}>
+      {showAll ? '收起至前 6 题' : '显示全部'}
+    </Button>}
+    <p className="p-3 text-xs text-slate-600">逐题合计 {total} {redistributed ? '· 重分配后' : total === student.original_score ? '=' : '·'} 原始分 {student.original_score ?? '—'}
+      {student.is_manual_override && ` · 最终生效分已人工微调为 ${student.final_score}，逐题明细为 AI 原始判分`}
+    </p>
+  </div>;
 }
