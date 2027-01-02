@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from statistics import median
 
-from core.homework import normalize_plain_text_answer
+from core.homework import normalize_plain_text_answer, question_keys
 
 
 def _conflicts(stem, reference):
@@ -78,7 +78,11 @@ def analyze_submissions(payload):
             and stats["blank_count"] * 5 >= total * 2
             and (stats["blank_count"] - median(others)) * 4 >= total
         )
-    return {"student_count": total, "questions": questions}
+    return {
+        "student_count": total,
+        "questions": questions,
+        "question_order": list(question_keys(payload)),
+    }
 
 
 def representative_samples(answers, limit):

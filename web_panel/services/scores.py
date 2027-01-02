@@ -13,13 +13,11 @@ from datetime import datetime, timezone
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from fastapi import HTTPException
-from .workspaces import workspace_lock
-from .. import models
 from grader.file_manager import FileManager
 from core.homework import student_info
-from .. import crud, schemas
+from .. import crud, models, schemas
 from ..config_provider import config_provider
-from .workspaces import child, latest_workspace
+from .workspaces import child, latest_workspace, workspace_lock
 
 
 MANUAL = "manual_score_overrides.json"

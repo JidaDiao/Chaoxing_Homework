@@ -206,3 +206,17 @@ def test_cli_subprocess(tmp_path):
         assert result.returncode == code, (result.stdout, result.stderr)
         assert json.loads(result.stdout)["exit_code"] == code
     assert (tmp_path / "sub.db").is_file() and not (tmp_path / "web_panel.db").exists()
+
+
+def test_failure_exits_and_foreground_queue(local):
+    local("rubric", "export", "a", "-o", "missing.json", code=4)
+    local("scores", "batch-override", "a", "--from-file", "missing.json", code=1)
+    local("grade", "run", "a", "--auto-accept-oral", code=2)
+    with database.SessionLocal() as db:
+        db.add(models.Task(id="pending-web", type="grade", status="pending"))
+        db.commit()
+    local("grade", "run", "a", "--auto-approve")
+    assert local("tasks", "show", "pending-web")["status"] == "pending"
+    assert local("tasks", "cancel", "pending-web")["status"] == "stopped"
+    local("upload", "run", "a", code=5)
+    assert not local("upload", "history", "a")

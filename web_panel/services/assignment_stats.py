@@ -8,7 +8,7 @@ from core.homework import student_info
 from .. import models, schemas
 
 
-def latest_results(db, assignment_ids=None):
+def latest_results(db, assignment_ids=None, *, questions_only=False):
     result = models.CrawlResult
     query = select(
         result.id,
@@ -22,17 +22,23 @@ def latest_results(db, assignment_ids=None):
     if assignment_ids is not None:
         query = query.where(result.assignment_id.in_(assignment_ids))
     ranked = query.subquery()
+    column = result.payload_json
+    if questions_only:
+        # Return only stems and limits to the badge endpoint, never entire class submissions.
+        from sqlalchemy import case
+        column = case((func.json_valid(column), func.json_extract(column, '$."题目"')), else_=None)
     rows = (
-        db.query(result.assignment_id, result.payload_json)
+        db.query(result.assignment_id, column)
         .join(ranked, result.id == ranked.c.id)
         .filter(ranked.c.position == 1)
     )
     for key, raw in rows.yield_per(16):
         try:
             payload = json.loads(raw)
-        except ValueError:
+        except (TypeError, ValueError):
             payload = {}
-        yield key, payload if isinstance(payload, dict) else {}
+        payload = payload if isinstance(payload, dict) else {}
+        yield key, {"题目": payload} if questions_only else payload
 
 
 def review_counts(payload):

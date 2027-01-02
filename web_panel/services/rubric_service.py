@@ -1,8 +1,9 @@
 """Shared two-phase review. A grading job consumes a frozen, validated snapshot."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -48,16 +49,16 @@ def read_payload(db, assignment_id):
         raise Conflict("答卷或题目信息缺失") from exc
 
 
-def precheck(db, assignment_id):
-    payload = read_payload(db, assignment_id)
+def _identities(db, ids):
     return {
-        "question_fingerprint": compute_question_fingerprint(payload),
-        "precheck": analyze_submissions(payload),
+        key: (compute_question_fingerprint(payload), list(question_keys(payload)))
+        for key, payload in latest_results(db, ids, questions_only=True)
+        if payload["题目"]
     }
 
 
 def badges(db, ids):
-    """Fixed query count, using only the latest crawl and small rubric columns."""
+    """Three queries for a page, with no answer bodies, rubric text or anchor payloads."""
     courses = dict(
         db.query(models.Assignment.id, models.CourseClass.course_id)
         .join(models.CourseClass)
@@ -71,33 +72,44 @@ def badges(db, ids):
             Row.course_id,
             Row.question_fingerprint,
             Row.status,
+            func.json_extract(Row.precheck_json, "$.question_order").label(
+                "question_order"
+            ),
         )
-        .filter(Row.course_id.in_(set(courses.values())))
+        .join(models.Assignment, Row.assignment_id == models.Assignment.id)
+        .join(models.CourseClass, models.Assignment.class_id == models.CourseClass.id)
+        .filter(
+            Row.course_id.in_(set(courses.values())),
+            Row.course_id == models.CourseClass.course_id,
+        )
         .order_by(Row.updated_at.desc())
         .all()
     )
-    by_id = {r.assignment_id: r for r in rows}
-    locked = {}
+    identities = _identities(db, {*ids, *(r.assignment_id for r in rows)})
+    by_id, locked = {}, {}
     for r in rows:
+        if identities.get(r.assignment_id) != (
+            r.question_fingerprint,
+            json.loads(r.question_order),
+        ):
+            continue
+        by_id[r.assignment_id] = r
         if r.status == "locked":
-            locked.setdefault((r.course_id, r.question_fingerprint), r.id)
+            locked.setdefault((r.course_id, r.question_fingerprint), []).append(r.id)
     result = {
         key: {"status": "none", "rubric_id": None, "reusable_id": None} for key in ids
     }
-    for key, payload in latest_results(db, ids):
-        if not isinstance(payload.get("题目"), dict) or not payload["题目"]:
-            continue
-        fp = compute_question_fingerprint(payload)
+    for key in ids:
+        fp, keys = identities.get(key, (None, []))
         row = by_id.get(key)
-        candidate = (
-            locked.get((courses.get(key), fp)) if question_keys(payload) else None
-        )
-        if row and row.question_fingerprint == fp and row.course_id == courses.get(key):
+        if row:
             result[key].update(status=row.status, rubric_id=row.id)
-        elif candidate:
-            result[key]["status"] = "reusable"
-        if candidate and (not row or row.id != candidate):
+        if keys:
+            options = locked.get((courses.get(key), fp), [])
+            candidate = next((rid for rid in options if not row or row.id != rid), None)
             result[key]["reusable_id"] = candidate
+            if candidate and not row:
+                result[key]["status"] = "reusable"
     return result
 
 
@@ -212,12 +224,14 @@ class RubricService:
             self.row
             and self.row.question_fingerprint == self.fp
             and self.row.course_id == self.course
+            and json.loads(self.row.precheck_json)["question_order"]
+            == self.stats["question_order"]
         )
 
     def _candidates(self):
         if not self.limits:
             return []
-        return (
+        rows = (
             self.db.query(Row, models.CourseClass.name)
             .join(models.Assignment, Row.assignment_id == models.Assignment.id)
             .join(
@@ -233,6 +247,16 @@ class RubricService:
             .order_by(Row.updated_at.desc())
             .all()
         )
+
+        if not rows:
+            return []
+        current = _identities(self.db, [r.assignment_id for r, _ in rows])
+        return [
+            (r, name)
+            for r, name in rows
+            if current.get(r.assignment_id)
+            == (self.fp, json.loads(r.precheck_json)["question_order"])
+        ]
 
     def show(self):
         result = (
@@ -286,7 +310,7 @@ class RubricService:
         row.anchors_json = dumps(data["anchors"])
         row.status = status
         row.source_rubric_id = data.get("source_rubric_id")
-        row.updated_at = datetime.utcnow()
+        row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         self.db.add(row)
         try:
             self.db.flush()
@@ -391,6 +415,14 @@ class RubricService:
             else:
                 if not any(p["id"] == old["id"] for p in patterns):
                     patterns.append(old)
+        for pattern in patterns:
+            if (
+                pattern["id"].startswith("scan:blank:")
+                and pattern["decision"] == "accepted"
+            ):
+                data["rubric"]["questions"][pattern["qid"]]["grading_mode"] = (
+                    "skipped_full_credit"
+                )
         data["source_rubric_id"] = None
 
     def update(self, body):
@@ -404,6 +436,14 @@ class RubricService:
             p["id"] for p in data["common_patterns"]
         }:
             raise ValueError("共性编号无效或决策冲突")
+        if body.rubric is not None:
+            if body.regenerate:
+                raise ValueError("不能同时替换标准与重新生成")
+            data["rubric"] = (
+                body.rubric
+                .check_limits(self.limits)
+                .model_dump()
+            )
         for p in data["common_patterns"]:
             if p["id"] in accept | reject:
                 p["decision"] = "accepted" if p["id"] in accept else "rejected"
@@ -411,10 +451,6 @@ class RubricService:
                     data["rubric"]["questions"][p["qid"]]["grading_mode"] = (
                         "skipped_full_credit" if p["id"] in accept else "standard"
                     )
-        if body.rubric is not None:
-            if body.regenerate:
-                raise ValueError("不能同时替换标准与重新生成")
-            data["rubric"] = body.rubric
         if body.regenerate:
             self._regenerate(data)
         return self._save(data)

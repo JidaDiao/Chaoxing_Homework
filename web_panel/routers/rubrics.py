@@ -30,28 +30,45 @@ def service(assignment_id: str, db: Session = Depends(dependencies.get_db)):
 def statuses(
     assignment_ids: list[str] = Query(min_length=1, max_length=500),
     db: Session = Depends(dependencies.get_db),
-):
+) -> dict[str, schemas.RubricBadge]:
     return badges(db, assignment_ids)
 
 
-@router.get(PATH)
+@router.get(
+    PATH, response_model=schemas.RubricResponse, response_model_exclude_unset=True
+)
 def show(rubrics=Depends(service)):
     return rubrics.show()
 
 
-@router.post(PATH + "/prepare", dependencies=admin)
+@router.post(
+    PATH + "/prepare",
+    dependencies=admin,
+    response_model=schemas.RubricResponse,
+    response_model_exclude_unset=True,
+)
 def prepare(
     body: schemas.RubricPrepare = schemas.RubricPrepare(), rubrics=Depends(service)
 ):
     return rubrics.prepare(body)
 
 
-@router.put(PATH, dependencies=admin)
+@router.put(
+    PATH,
+    dependencies=admin,
+    response_model=schemas.RubricResponse,
+    response_model_exclude_unset=True,
+)
 def update(body: schemas.RubricUpdate, rubrics=Depends(service)):
     return rubrics.update(body)
 
 
-@router.post(PATH + "/lock", dependencies=admin)
+@router.post(
+    PATH + "/lock",
+    dependencies=admin,
+    response_model=schemas.RubricResponse,
+    response_model_exclude_unset=True,
+)
 def lock(
     body: schemas.RubricTransition = schemas.RubricTransition(),
     rubrics=Depends(service),
@@ -59,7 +76,12 @@ def lock(
     return rubrics.transition("locked", body.expected_updated_at)
 
 
-@router.post(PATH + "/unlock", dependencies=admin)
+@router.post(
+    PATH + "/unlock",
+    dependencies=admin,
+    response_model=schemas.RubricResponse,
+    response_model_exclude_unset=True,
+)
 def unlock(
     body: schemas.RubricTransition = schemas.RubricTransition(),
     rubrics=Depends(service),

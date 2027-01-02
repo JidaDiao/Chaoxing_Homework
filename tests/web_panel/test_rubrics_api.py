@@ -165,3 +165,68 @@ def test_versioned_migration_and_race(api):
         api.post("/assignments/a/rubric/lock")
         with pytest.raises(Conflict):
             stale.transition("locked")
+
+
+def test_changed_question_identity_invalidates_lock_and_parallel_badge(api):
+    base = "/assignments/a/rubric"
+    api.post(base + "/prepare").raise_for_status()
+    api.post(base + "/lock").raise_for_status()
+    with database.SessionLocal() as db:
+        result = crud.get_latest_crawl_result_by_assignment(db, "a")
+        payload = json.loads(result.payload_json)
+        payload["题目"]["new"] = payload["题目"].pop("q")
+        result.payload_json = json.dumps(payload)
+        db.commit()
+    assert api.get(base).json()["status"] == "none"
+    assert api.get("/assignments/b/rubric").json()["parallel"] == []
+    states = api.get(
+        "/assignments/rubric-statuses?assignment_ids=a&assignment_ids=b"
+    ).json()
+    assert all(item["status"] == "none" for item in states.values())
+    assert (
+        api.post("/tasks/", json={"type": "grade", "assignment_id": "a"}).status_code
+        == 409
+    )
+
+
+def test_migration_failure_rolls_back_marker(api, monkeypatch):
+    with database.SessionLocal() as db:
+        db.query(models.Migration).delete()
+        crud.update_config(db, "temperature_prepare", 0.3)
+        defaults = config_loader.get_default_configs
+        monkeypatch.setattr(
+            config_loader, "get_default_configs", lambda: [*defaults(), {}]
+        )
+        with pytest.raises(KeyError):
+            config_loader.seed_configs(db)
+        assert not db.query(models.Migration).count()
+        assert crud.config_value(crud.get_config(db, "temperature_prepare")) == 0.3
+        monkeypatch.setattr(config_loader, "get_default_configs", defaults)
+        config_loader.seed_configs(db)
+        assert crud.config_value(crud.get_config(db, "temperature_prepare")) == 0.2
+
+
+def test_accept_blank_regenerate_and_remove_source(api):
+    base = "/assignments/a/rubric"
+    api.post(base + "/prepare").raise_for_status()
+    data = api.put(
+        base, json={"accept_patterns": ["scan:blank:q"], "regenerate": True}
+    ).json()
+    assert data["rubric"]["questions"]["q"]["grading_mode"] == "skipped_full_credit"
+    api.post(base + "/lock").raise_for_status()
+    api.post(
+        "/assignments/b/rubric/prepare", json={"reuse_parallel": True}
+    ).raise_for_status()
+    with database.SessionLocal() as db:
+        assert crud.delete_assignment_tree(db, "a")
+        assert db.query(models.GradingRubric).one().source_rubric_id is None
+
+
+def test_contract_schema_and_authorization(api):
+    spec = api.get("/openapi.json").json()
+    assert "QuestionScore" in spec["components"]["schemas"]
+    assert "RubricResponse" in spec["components"]["schemas"]
+    api.cookies.clear()
+    assert api.get("/assignments/a/rubric").status_code == 401
+    assert api.post("/assignments/a/rubric/prepare").status_code == 401
+    assert api.get("/assignments/rubric-statuses?assignment_ids=a").status_code == 401

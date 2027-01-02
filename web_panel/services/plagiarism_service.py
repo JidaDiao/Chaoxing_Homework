@@ -394,5 +394,3 @@ async def submit_upload(payload, db):
         status=task.status,
         total=len(assignment_ids),
     )
-
-

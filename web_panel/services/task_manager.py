@@ -19,7 +19,7 @@ from .. import models, schemas, crud, database
 from ..config_provider import config_provider
 from .logger import task_logger, QueueHandler
 from core.browser import BrowserManager
-from core.homework import merge_results
+from core.homework import compute_question_fingerprint, merge_results, question_keys
 from .scores import ScoreBook
 from .rubric_service import RubricService, Conflict, ConfirmationRequired
 from .workspaces import child, task_directory, workspace_lock
@@ -399,7 +399,7 @@ class TaskManager:
     def _check_stopped(task_id):
         with database.SessionLocal() as session:
             row = session.get(models.Task, task_id)
-            if row is None or row.status == "stopped":
+            if row is not None and row.status == "stopped":
                 raise asyncio.CancelledError()
 
     async def _run_task(self, task_id: str, task_type: str, assignment_id: Optional[str]):
@@ -432,9 +432,9 @@ class TaskManager:
                     if assignment_id:
                         snapshot = await asyncio.to_thread(self._locked_snapshot, task_id, assignment_id, config)
                         workspace = self._prepare_grade_workspace(assignment_id, task_id)
-                        from core.homework import compute_question_fingerprint
                         payload = FileManager.import_json_file(str(workspace / "answer.json"))
-                        if compute_question_fingerprint(payload) != snapshot["question_fingerprint"]:
+                        if (compute_question_fingerprint(payload) != snapshot["question_fingerprint"]
+                                or list(question_keys(payload)) != snapshot["precheck"]["question_order"]):
                             raise Conflict("题目已变化，请重新确认标准")
                         homework_dirs = [str(workspace)]
                     grader = HomeworkGrader(
@@ -686,6 +686,7 @@ class TaskManager:
                             max_concurrent=1,
                             request_timeout=request_timeout,
                         )
+                        self._check_stopped(task_id)
                         result = await processor.upload_import_template(
                             assignment.review_url,
                             assignment_id,
@@ -830,6 +831,7 @@ class TaskManager:
                                         max_concurrent=1,
                                         request_timeout=request_timeout,
                                     )
+                                    self._check_stopped(task_id)
                                     result = await processor.upload_import_template(
                                         assignment.review_url,
                                         assignment_id,

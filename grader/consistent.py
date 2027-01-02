@@ -1,9 +1,9 @@
 """Build a deterministic set of grading requests before launching worker threads."""
 
 import json
-from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
-from functools import partial
 
 from core.homework import normalize_plain_text_answer
 from .message_builder import MessageBuilder
@@ -85,10 +85,12 @@ def skipped(rule):
 def grade_clusters(answers, rubric, batch_size, workers, request, publish):
     """One owner per (question, plain text). Never share image/attachment marks."""
     owners, refs, pending = {}, {}, {}
+    fixed = defaultdict(dict)
     for name, entries in answers.items():
         refs[name] = {}
         for key, rule in rubric.questions.items():
             if rule.grading_mode != "standard":
+                fixed[name][key] = skipped(rule)
                 continue
             answer = entries[key]
             owner = name
@@ -97,9 +99,16 @@ def grade_clusters(answers, rubric, batch_size, workers, request, publish):
                 or answer.get("attachments")
                 or answer.get("has_attachment")
             ):
-                owner = owners.setdefault(
-                    (key, normalize_plain_text_answer(answer)), name
-                )
+                text = normalize_plain_text_answer(answer)
+                if not text.strip():
+                    fixed[name][key] = {
+                        "score": 0,
+                        "matched_items": [],
+                        "deductions": ["未作答"],
+                        "reason": "未作答",
+                    }
+                    continue
+                owner = owners.setdefault((key, text), name)
             refs[name][key] = owner
             if owner == name:
                 pending.setdefault(name, {})[key] = answer
@@ -107,20 +116,34 @@ def grade_clusters(answers, rubric, batch_size, workers, request, publish):
     batches = [
         dict(items[i : i + batch_size]) for i in range(0, len(items), batch_size)
     ]
+    # Publish only after every representative needed by a student has returned.
+    # Keep progress and checkpoint callbacks on the caller's thread.
+    waiting = defaultdict(list)
+    remaining = {}
     results = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            pool.submit(copy_context().run, partial(request, batch))
-            for batch in batches
-        ]
-        for future in futures:
-            results.update(future.result())
-    for name, by_question in refs.items():
+
+    def finish(name):
+        by_question = refs[name]
         if any(results[owner] is None for owner in by_question.values()):
             publish(name, None, "模型输出校验失败，需人工核验", None)
-            continue
-        marks = {
-            key: results[by_question[key]][key] if key in by_question else skipped(rule)
-            for key, rule in rubric.questions.items()
-        }
-        publish(name, *summarize_questions(marks, rubric))
+            return
+        marks = {key: results[owner][key] for key, owner in by_question.items()}
+        publish(name, *summarize_questions({**marks, **fixed[name]}, rubric))
+
+    for name, by_question in refs.items():
+        dependencies = set(by_question.values())
+        remaining[name] = len(dependencies)
+        if not dependencies:
+            finish(name)
+        for owner in dependencies:
+            waiting[owner].append(name)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(copy_context().run, request, batch) for batch in batches]
+        for future in as_completed(futures):
+            returned = future.result()
+            results.update(returned)
+            for owner in returned:
+                for name in waiting[owner]:
+                    remaining[name] -= 1
+                    if not remaining[name]:
+                        finish(name)

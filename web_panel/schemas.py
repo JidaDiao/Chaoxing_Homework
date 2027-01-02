@@ -1,6 +1,8 @@
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Annotated, Optional, Any, List, Union
+from typing import Literal, Annotated, Optional, Any, List, Union
 from datetime import datetime
+
+from grader.rubric_schema import CommonPatternItem, StructuredRubric
 
 class UserBase(BaseModel):
     username: str
@@ -369,8 +371,20 @@ class ScoreUpdate(BaseModel):
     overrides: list[ScoreOverride] = Field(min_length=1)
 
 
+class Mark(BaseModel):
+    score: float
+    matched_items: list[str]
+    deductions: list[str]
+    reason: str
+
+
+class QuestionScore(Mark):
+    max_score: float
+    grading_mode: Literal["standard", "skipped_full_credit", "skipped_redistribute"]
+
+
 class StudentScoreItem(BaseModel):
-    question_scores: dict[str, dict[str, Any]] | None = None
+    question_scores: dict[str, QuestionScore] | None = None
     name: str
     student_id: str | None
     original_score: float | None
@@ -467,7 +481,7 @@ class RubricUpdate(BaseModel):
     question_notes: dict[str, str] | None = None
     accept_patterns: list[str] = []
     reject_patterns: list[str] = []
-    rubric: dict[str, Any] | None = None
+    rubric: StructuredRubric | None = None
     regenerate: bool = False
     expected_updated_at: str | None = None
 
@@ -475,3 +489,64 @@ class RubricUpdate(BaseModel):
 class RubricTransition(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     expected_updated_at: str | None = None
+
+class FrequentAnswer(BaseModel):
+    text: str
+    count: int
+
+
+class QuestionStats(BaseModel):
+    blank_count: int
+    blank_rate: float
+    abnormal_blank: bool
+    image_only_count: int
+    image_only_rate: float
+    format_deviation: bool
+    conflicts: list[str]
+    frequent_answers: list[FrequentAnswer]
+
+
+class Precheck(BaseModel):
+    student_count: int
+    question_order: list[str]
+    questions: dict[str, QuestionStats]
+
+
+class ParallelRubric(BaseModel):
+    id: str
+    assignment_id: str
+    title: str
+    class_name: str
+    precheck: Precheck
+
+
+class RubricBadge(BaseModel):
+    status: Literal["none", "draft", "locked", "reusable"]
+    rubric_id: str | None
+    reusable_id: str | None
+
+
+class FrozenAnchor(BaseModel):
+    answers: dict[str, dict[str, Any]]
+    questions: dict[str, Mark]
+
+
+class RubricResponse(BaseModel):
+    id: str | None
+    course_id: str
+    assignment_id: str
+    title: str
+    status: Literal["none", "draft", "locked"]
+    question_fingerprint: str
+    precheck: Precheck
+    parallel: list[ParallelRubric]
+    oral_rule_alert: list[str]
+    teacher_note: str | None = None
+    question_notes: dict[str, str] | None = None
+    rubric: StructuredRubric | None = None
+    rubric_markdown: str | None = None
+    anchors: list[FrozenAnchor] | None = None
+    common_patterns: list[CommonPatternItem] | None = None
+    source_rubric_id: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
