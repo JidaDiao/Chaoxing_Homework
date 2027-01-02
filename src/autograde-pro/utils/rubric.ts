@@ -18,7 +18,7 @@ export function differences(current: Precheck, source: Precheck) {
 }
 
 export function ruleError(text: string) {
-  const vague = text.match(/酌情|左右|适当|视情况|大致|基本/);
+  const vague = text.match(/酌情|左右/);
   if (!text.trim()) return '请填写规则内容';
   return vague ? `含模糊措辞「${vague[0]}」，请改成可判定的条件` : '';
 }

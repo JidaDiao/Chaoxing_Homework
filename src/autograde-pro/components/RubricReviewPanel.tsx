@@ -75,6 +75,10 @@ function Patterns({ data, saved, prompts, onChange, jump }: {
       const stem = prompt?.题干?.text;
       const accepted = p.decision === 'accepted';
       const rejected = p.decision === 'rejected';
+      // Reuse copies accepted findings, but scan results are recomputed for this class.
+      const fromSource = data.source_rubric_id && !p.id.startsWith('scan:');
+      const classSize = data.precheck.student_count;
+      const showClassSize = !fromSource && classSize > 0 && p.affected_count <= classSize;
       const original = saved.common_patterns.find(o => o.id === p.id).decision;
       return <article key={p.id} className={`space-y-2 border rounded-lg p-3 ${rejected ? 'bg-slate-50 text-slate-600' : isOral(p) ? 'border-rose-200 bg-rose-50/70' : 'bg-white'}`}>
         <div className="flex items-center flex-wrap gap-2 text-xs">
@@ -92,7 +96,7 @@ function Patterns({ data, saved, prompts, onChange, jump }: {
             <div className="flex-1 h-1.5 rounded-full overflow-hidden bg-slate-200">
               <div className={`h-full ${isOral(p) ? 'bg-rose-500' : 'bg-slate-500'}`} style={{ width: percent(p.affected_ratio) }} />
             </div>
-            {p.affected_count} / {data.precheck.student_count} 人 · {percent(p.affected_ratio)}
+            <span>{fromSource && '来源班 '}{p.affected_count}{showClassSize && ` / ${classSize}`} 人 · {percent(p.affected_ratio)}</span>
           </div>
           <p className="text-xs leading-5 text-slate-700">建议 · {p.suggestion}</p>
           {isExemption(p) && <p className="text-xs leading-5 text-rose-800">确认课上确有免做要求后再采纳。未采纳时默认按原题评分，异常空白会在报告中预警。</p>}
@@ -227,10 +231,6 @@ export const RubricReviewPanel: React.FC<Props> = ({ assignmentId, className, po
     change({ ...data, rubric: { questions: { ...questions, [key]: q } },
       common_patterns: data.common_patterns.map(p => {
         if (!changedMode || p.qid !== key || !isExemption(p)) return p;
-        // A changed scan:blank decision overrides grading_mode on the server.
-        if (q.grading_mode === 'skipped_redistribute' || q.grading_mode === saved.rubric.questions[key].grading_mode) {
-          return { ...p, decision: saved.common_patterns.find(s => s.id === p.id).decision };
-        }
         return { ...p, decision: q.grading_mode === 'standard' ? 'rejected' : 'accepted' };
       }),
     });
