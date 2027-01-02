@@ -93,3 +93,13 @@ def render_rubric_markdown(rubric):
         lines.extend(f"- 可接受 {item}" for item in q.accepted_variants)
         lines.extend(f"- 扣分规则 {item}" for item in q.deduction_rules)
     return "\n".join(lines)
+
+
+def question_limits(plan):
+    """Older all-subjective exports have no point scale. Allocate exactly 100."""
+    if plan.platform_scale:
+        return {k: q["max_score"] for k, q in plan.questions.items()}
+    if not plan.questions:
+        return {}
+    each, remainder = divmod(10000, len(plan.questions))
+    return {k: (each + (i < remainder)) / 100 for i, k in enumerate(plan.questions)}

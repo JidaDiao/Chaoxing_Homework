@@ -70,3 +70,53 @@ def _validate_student_scores(student_scores: Any, expected_ids: Iterable[str], m
             return ValidationResult(False, f"student_scores[{student_id}].scoring_criteria must be a string")
 
     return ValidationResult(True, "")
+
+
+def validate_questions(questions, limits):
+    if not isinstance(questions, dict) or questions.keys() != limits.keys():
+        raise ValueError("小题缺失或多余")
+    for key, maximum in limits.items():
+        item = questions[key]
+        if not isinstance(item, dict) or item.keys() != {"score", "matched_items", "deductions", "reason"}:
+            raise ValueError("小题字段错误")
+        score = item["score"]
+        if type(score) not in (int, float) or not 0 <= score <= maximum:
+            raise ValueError("小题分数越界")
+        if not isinstance(item["reason"], str) or not item["reason"].strip():
+            raise ValueError("缺少理由")
+        for field in ("matched_items", "deductions"):
+            if not isinstance(item[field], list) or not all(isinstance(s, str) for s in item[field]):
+                raise ValueError("命中项和扣分项必须为字符串列表")
+    return questions
+
+
+def validate_question_batch(payload, requests):
+    rows = payload.get("student_scores") if isinstance(payload, dict) else None
+    if not isinstance(rows, dict) or rows.keys() != requests.keys():
+        raise ValueError("学生名单不符")
+    return {
+        name: validate_questions(rows[name].get("questions") if isinstance(rows[name], dict) else None, limits)
+        for name, limits in requests.items()
+    }
+
+
+def summarize_questions(questions, rubric):
+    from decimal import Decimal
+
+    validate_questions(questions, rubric.limits())
+    details = {}
+    earned = available = total = Decimal(0)
+    comments = []
+    for key, rule in rubric.questions.items():
+        item = questions[key]
+        maximum = Decimal(str(rule.max_score))
+        total += maximum
+        if rule.grading_mode != "skipped_redistribute":
+            available += maximum
+            earned += Decimal(str(item["score"]))
+        details[key] = {**item, "max_score": rule.max_score, "grading_mode": rule.grading_mode}
+        comments.append(f"{key} {item['score']:g}/{rule.max_score:g} {item['reason']}")
+    if available != total:
+        earned = (earned * total / available).quantize(Decimal("0.000001"))
+        comments.append(f"免做题按其余题分值比例重分配，折合 {float(earned):g} 分")
+    return float(earned), "\n".join(comments), details

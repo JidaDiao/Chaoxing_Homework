@@ -90,3 +90,52 @@ def request_with_schema(create, params, schema, *, responses=False):
     except (AttributeError, TypeError):
         pass  # Some built-in callables cannot carry attributes.
     return result
+
+
+def _object(fields):
+    return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+
+
+def _array(item):
+    return {"type": "array", "items": item}
+
+
+def question_schema(limits):
+    """The model never has to sum marks, including in the anchor examples."""
+    text = {"type": "string"}
+    return _object({
+        key: _object({
+            "score": {"type": "number", "minimum": 0, "maximum": maximum},
+            "matched_items": _array(text), "deductions": _array(text), "reason": text,
+        }) for key, maximum in limits.items()
+    })
+
+
+def batch_schema(requests):
+    scores = {name: _object({"questions": question_schema(limits)}) for name, limits in requests.items()}
+    return {"name": "question_grades", "strict": True, "schema": _object({"student_scores": _object(scores)})}
+
+
+def draft_schema(limits, samples):
+    text = {"type": "string"}
+    number = {"type": "number", "minimum": 0}
+    question = _object({
+        "max_score": number,
+        "grading_mode": {"type": "string", "enum": ["standard"]},
+        "items": _array(_object({"description": text, "points": number})),
+        "accepted_variants": _array(text), "deduction_rules": _array(text),
+    })
+    pattern = _object({
+        "id": text, "qid": {"type": "string", "enum": list(limits)},
+        "type": {"type": "string", "enum": [
+            "suspected_oral_rule", "acceptable_variant", "common_mistake", "stem_ref_conflict",
+        ]},
+        "description": text, "affected_count": {"type": "integer", "minimum": 0},
+        "affected_ratio": {"type": "number", "minimum": 0, "maximum": 1}, "suggestion": text,
+    })
+    schema = _object({
+        "rubric": _object({"questions": _object(dict.fromkeys(limits, question))}),
+        "common_patterns": _array(pattern),
+        "anchors": _object({name: question_schema(limits) for name in samples}),
+    })
+    return {"name": "rubric_draft", "strict": True, "schema": schema}

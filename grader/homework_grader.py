@@ -17,7 +17,8 @@ from .message_builder import MessageBuilder
 from .homework_processor import HomeworkProcessor
 from .llm_client import LLMClient, LLMError
 from .completions_client import CompletionsClient
-from utils import randomselect_uncorrected, pop_uncorrected
+from utils import pop_uncorrected
+from .submission_analyzer import analyze_submissions, representative_samples
 
 
 class HomeworkGrader(IHomeworkGrader):
@@ -40,6 +41,7 @@ class HomeworkGrader(IHomeworkGrader):
         config: Any,
         progress_callback: Optional[Callable[[int, int, str, Optional[str]], None]] = None,
         homework_dirs: Optional[List[str]] = None,
+        locked_rubric: Optional[dict] = None,
     ):
         """初始化作业批改器
 
@@ -54,6 +56,7 @@ class HomeworkGrader(IHomeworkGrader):
 
         # 直接使用config对象，不需要转换为字典
         self.config = config
+        self.locked_rubric = locked_rubric
 
         # 创建各组件实例
         self.llm_client = LLMClient(
@@ -147,7 +150,32 @@ class HomeworkGrader(IHomeworkGrader):
         # Keep intermediate subjective marks separate from final platform totals on resume.
         workspace = os.path.join(base_dir, ".subjective") if plan.platform_scale else base_dir
         os.makedirs(workspace, exist_ok=True)
-        scores = self._grade_subjective(plan.model_input(), workspace, context_mode) if plan.answers else {}
+        snapshot = self.locked_rubric
+        if snapshot and plan.answers:
+            processor = ScoreProcessorV2.for_rubric(self.config, self.llm_client, self.completions_client)
+            processor.on_score_update = self._make_score_callback(
+                homework_dir, os.path.basename(homework_dir), workspace, len(plan.answers)
+            )
+            processor.load_locked_rubric(payload, snapshot)
+            self.file_manager.save_grading_standard(snapshot["rubric_markdown"], base_dir=base_dir)
+            scores = processor.grade_locked(plan.answers)
+        else:
+            scores = self._grade_subjective(plan.model_input(), workspace, context_mode) if plan.answers else {}
+        report = {
+            "precheck": analyze_submissions(payload),
+            "common_patterns": (snapshot or {}).get("common_patterns", []),
+            "oral_rule_alert": (snapshot or {}).get("oral_rule_alert", []),
+            "rubric_id": (snapshot or {}).get("id"),
+            "rubric": (snapshot or {}).get("rubric"),
+            "anchors": [a["questions"] for a in (snapshot or {}).get("anchors", [])],
+            "normalization": "已归一化" if self.config.pulling_students_up else "未启用归一化",
+        }
+        if plan.platform_scale:
+            report["normalization"] = "已跳过归一化（平台分值模式）"
+            logging.info(report["normalization"])
+        if report["oral_rule_alert"]:
+            logging.warning("oral_rule_alert %s", report["oral_rule_alert"])
+        self.file_manager.save_json_file(report, os.path.join(base_dir, "grading_report.json"))
         self._save_results(plan, scores, base_dir)
 
     def _grade_subjective(self, homework_data, base_dir, context_mode):
@@ -223,8 +251,8 @@ class HomeworkGrader(IHomeworkGrader):
                 prepare_system_prompt=getattr(self.config, "prepare_system_prompt", ""),
                 on_score_update=score_callback,
                 maximum=homework_data["maximum"],
-                temperature_prepare=getattr(self.config, "temperature_prepare", 0.3),
-                temperature_gen=getattr(self.config, "temperature_gen", 0.5),
+                temperature_prepare=getattr(self.config, "temperature_prepare", 0.2),
+                temperature_gen=getattr(self.config, "temperature_gen", 0.0),
                 max_tokens_prepare=getattr(self.config, "max_tokens_prepare", 4096),
                 max_tokens_gen=getattr(self.config, "max_tokens_gen", 4096),
                 retry_backoff_sec=getattr(self.config, "retry_backoff_sec", 1.0),
@@ -267,9 +295,10 @@ class HomeworkGrader(IHomeworkGrader):
 
                 prepare_error: Optional[Exception] = None
                 while sample_number >= lower_bound:
-                    sample_students, sample_keys = randomselect_uncorrected(
-                        student_answers_prompt_uncorrected, sample_number
+                    sample_keys = representative_samples(
+                        {k: homework_data["学生回答"][k] for k in student_answers_prompt_uncorrected}, sample_number
                     )
+                    sample_students = {k: student_answers_prompt_uncorrected[k] for k in sample_keys}
                     try:
                         prepare_result = score_processor.create_prepare_result(
                             sample_students, sample_number
@@ -407,7 +436,7 @@ class HomeworkGrader(IHomeworkGrader):
         return "stateless"
 
     def _resolve_concurrency(self) -> int:
-        return max(1, getattr(self.config, "llm_concurrency", 1))
+        return max(1, getattr(self.config, "llm_concurrency", 3))
 
     def _resolve_score_concurrency(self, context_mode: str) -> int:
         if context_mode == "chain":
@@ -499,8 +528,8 @@ class HomeworkGrader(IHomeworkGrader):
             gen_model=self.config.gen_model,
             number_prepare_min=self.config.number_prepare_min,
             number_gen_min=self.config.number_gen_min,
-            temperature_prepare=getattr(self.config, "temperature_prepare", 0.3),
-            temperature_gen=getattr(self.config, "temperature_gen", 0.5),
+            temperature_prepare=getattr(self.config, "temperature_prepare", 0.2),
+            temperature_gen=getattr(self.config, "temperature_gen", 0.0),
             max_tokens_prepare=getattr(self.config, "max_tokens_prepare", 4096),
             max_tokens_gen=getattr(self.config, "max_tokens_gen", 4096),
             top_p_prepare=getattr(self.config, "top_p_prepare", 1.0),

@@ -41,13 +41,13 @@ def build_parser():
     parser.add_argument('--original_max', type=int, default=85, help='高于这个分数不缩放')
     parser.add_argument('--llm_backend', type=str, default='responses', help='LLM backend (responses/completions)')
     parser.add_argument('--llm_context_mode', type=str, default='chain', help='Responses context mode')
-    parser.add_argument('--llm_concurrency', type=int, default=1, help='LLM concurrency (chain 模式下为并行作业数)')
-    parser.add_argument('--llm_batch_size', type=int, default=3, help='Batch size per LLM request')
+    parser.add_argument('--llm_concurrency', type=int, default=3, help='LLM concurrency (chain 模式下为并行作业数)')
+    parser.add_argument('--llm_batch_size', type=int, default=1, help='Batch size per LLM request')
     parser.add_argument('--llm_prepare_sample_count', type=int, default=5, help='Sample size for grading standard')
     parser.add_argument('--image_short_edge_min', type=int, default=256, help='图片缩放短边最小值')
     parser.add_argument('--image_long_edge_max', type=int, default=1024, help='图片缩放长边最大值')
-    parser.add_argument('--temperature_prepare', type=float, default=0.3, help='Temperature for prepare stage')
-    parser.add_argument('--temperature_gen', type=float, default=0.5, help='Temperature for grading stage')
+    parser.add_argument('--temperature_prepare', type=float, default=0.2, help='Temperature for prepare stage')
+    parser.add_argument('--temperature_gen', type=float, default=0.0, help='Temperature for grading stage')
     parser.add_argument('--max_tokens_prepare', type=int, default=4096, help='Max tokens for prepare stage')
     parser.add_argument('--max_tokens_gen', type=int, default=4096, help='Max tokens for grading stage')
     parser.add_argument('--top_p_prepare', type=float, default=1.0, help='Top-p for prepare stage')
@@ -68,12 +68,12 @@ def build_parser():
             请根据学生的回答进行评分，具体要求如下：
 
             ### 注意事项：
-            1. **评分范围：**所有题目分数总和100分，每道题分数尽量均匀分配，分数应客观体现学生的作答情况。
+            1. **评分范围：**按题目标注的分值上限评分，分数应客观体现学生的作答情况。
             2. **学生回答形式：** 可能是文本、图片或两者结合，请根据实际情况判断图片与题目内容的对应关系。
             3. **学生水平：** 整体水平较低，部分题目可能空白未作答，请合理结合回答内容和逻辑进行评分，**若无作答则给0分**。
             4. **主观判断：** 若对题干有不理解之处，需结合学生作答进行主观判断，给出适当评分。
             5. **整体评分规则：** 观察完所有学生的作答后，生成评分标准，并为所有学生打分，同时提供打分依据。
-            6. **灵活思考：** 若所有学生的回答与题干有偏差，可能是题外约定未体现，请灵活给予分数，而非一律低分。
+            6. **灵活思考：** 若所有学生的回答与题干有偏差，可能是题外约定未体现，请标记待核实，未经确认按原题评分。
 
 
             ### 输出规则：
@@ -97,7 +97,7 @@ def build_parser():
             请根据学生的回答进行评分，具体要求如下：
 
             ### 注意事项：
-            1. **评分范围：0-100分**，分数应有一定随机性，避免过于整齐。
+            1. **评分范围：按题目标注分值**，同等作答应同分。
             2. **学生回答形式：** 可能是文本、图片或两者结合，请根据实际情况判断图片与题目内容的对应关系。
             3. **学生水平：** 整体水平较低，部分题目可能空白未作答，请合理结合回答内容和逻辑进行评分，**若无作答则给0分**。
             4. **主观判断：** 若对题干有不理解之处，需结合学生作答进行主观判断，给出适当评分。

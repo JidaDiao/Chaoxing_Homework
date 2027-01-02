@@ -24,7 +24,7 @@ class GradingPlan:
         maxima = [q.get("max_score") for q in subjective.values()]
         self.platform_scale = bool(objective) or bool(maxima and all(_points(n) for n in maxima))
         missing_limits = self.platform_scale and not all(_points(n) for n in maxima)
-        self.maximum = sum(maxima) if self.platform_scale and not missing_limits else 100
+        self.maximum = round(sum(maxima), 10) if self.platform_scale and not missing_limits else 100
         self.manual = {}
         self.objective_scores = {}
         self.answers = {}
@@ -85,6 +85,8 @@ class GradingPlan:
                 "score": round(objective + points, 6),
                 "scoring_criteria": detail.get("scoring_criteria", ""),
             }
+            if "question_scores" in detail:
+                result[name]["question_scores"] = detail["question_scores"]
             if self.platform_scale:
                 result[name].update(objective_score=objective, subjective_score=points)
         return result
