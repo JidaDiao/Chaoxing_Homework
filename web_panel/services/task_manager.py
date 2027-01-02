@@ -34,6 +34,7 @@ from crawler.crawler import ChaoxingCrawler
 
 # Setup root logger capture
 root_logger = logging.getLogger()
+foreground_task = ContextVar("foreground_task", default=False)
 task_context_id: ContextVar[Optional[str]] = ContextVar("task_context_id", default=None)
 
 
@@ -394,6 +395,13 @@ class TaskManager:
             self._current_crawl_job_future = asyncio.create_task(self._run_crawl_job(job.id, user_id))
             return job
 
+    @staticmethod
+    def _check_stopped(task_id):
+        with database.SessionLocal() as session:
+            row = session.get(models.Task, task_id)
+            if row is None or row.status == "stopped":
+                raise asyncio.CancelledError()
+
     async def _run_task(self, task_id: str, task_type: str, assignment_id: Optional[str]):
         token = task_context_id.set(task_id)
         logging.info(f"开始执行任务: {task_type} (ID: {task_id})")
@@ -438,6 +446,7 @@ class TaskManager:
                     loop = asyncio.get_running_loop()
                     ctx = copy_context()
                     await loop.run_in_executor(self._blocking_executor, ctx.run, grader.run)
+                    self._check_stopped(task_id)
                     if assignment_id:
                         self._set_assignment_graded(assignment_id, True, workspace)
                 elif task_type == "upload":
@@ -479,7 +488,7 @@ class TaskManager:
             db = database.SessionLocal()
             try:
                 task = db.query(models.Task).filter(models.Task.id == task_id).first()
-                if task:
+                if task and task.status != "stopped":
                     task.status = status
                     task.end_time = datetime.utcnow()
                     task.error_message = error_msg
@@ -491,7 +500,8 @@ class TaskManager:
                 self._running_tasks.pop(task_id, None)
                 self._task_futures.pop(task_id, None)
             task_context_id.reset(token)
-            await self._start_next_pending()
+            if not foreground_task.get():
+                await self._start_next_pending()
 
     def _set_assignment_graded(self, assignment_id: str, graded: bool, workspace: Optional[Path] = None) -> None:
         db = database.SessionLocal()
@@ -942,7 +952,7 @@ class TaskManager:
             raise Exception("任务不存在")
         if crud.get_crawl_job(db, task_id):
             return await self.cancel_crawl_job(task_id, db)
-        if task.status != "running":
+        if task.status not in ("running", "pending"):
             return task
 
         async with self._lock:
@@ -1087,6 +1097,11 @@ class TaskManager:
         if job.status not in ("stopped", "failed"):
             raise Exception("任务状态不可恢复")
 
+        for item in crud.list_crawl_job_items(db, job.id):
+            if item.status != "success":
+                item.status = "pending"
+                item.attempt_count = 0
+                item.last_error = None
         job.status = "running"
         job.error_message = None
         job.end_time = None
@@ -1113,6 +1128,8 @@ class TaskManager:
             db.commit()
             db.refresh(task)
 
+        _, task.log_path = self._attach_log_handlers(job_id)
+        db.commit()
         self._current_crawl_job_id = job_id
         self._current_crawl_job_future = asyncio.create_task(self._run_crawl_job(job_id, job.user_id))
         return task
@@ -1145,6 +1162,7 @@ class TaskManager:
                 raise RuntimeError("任务无作业项")
 
             for item in items:
+                self._check_stopped(job_id)
                 if item.status == "success":
                     continue
                 assignment = db.query(models.Assignment).filter(models.Assignment.id == item.assignment_id).first()
@@ -1179,6 +1197,7 @@ class TaskManager:
                             max_workers,
                             existing_students=existing_students or None,
                         )
+                        self._check_stopped(job_id)
                         if existing_payload:
                             result = merge_results(existing_payload, result)
                         template_meta = result.get("import_template") or {}

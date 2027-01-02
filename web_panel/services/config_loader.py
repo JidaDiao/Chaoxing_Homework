@@ -118,9 +118,6 @@ def seed_configs(db: Session):
     try:
         version = "consistent_grading_v1"
         first = db.execute(insert(models.Migration).values(key=version).on_conflict_do_nothing()).rowcount
-        if not first:
-            # Avoid rewriting any user changes on later launches.
-            db.commit()
         db.query(models.Config).filter_by(key="llm_fewshot_count").delete()
         existing = {row.key: row for row in db.query(models.Config)}
         old = {"temperature_gen": 0.5, "temperature_prepare": 0.3, "llm_concurrency": 1, "llm_batch_size": 3}

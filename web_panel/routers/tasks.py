@@ -76,6 +76,8 @@ def delete_task(task_id: str, db: Session = Depends(dependencies.get_db)):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
     if task.status == "running":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="任务运行中，无法删除")
+    db.query(models.GradeRequest).filter_by(task_id=task_id).delete()
+    db.query(models.TaskMeta).filter_by(task_id=task_id).delete()
     db.delete(task)
     db.commit()
     task_logger.remove_queue(task_id)

@@ -670,10 +670,22 @@ def list_import_templates_by_job(
         .all()
     )
 
+def _delete_grading_data(db, ids):
+    rubric = models.GradingRubric
+    sources = db.query(rubric.id).filter(rubric.assignment_id.in_(ids))
+    db.query(rubric).filter(rubric.source_rubric_id.in_(sources)).update(
+        {"source_rubric_id": None}, synchronize_session=False
+    )
+    db.query(rubric).filter(rubric.assignment_id.in_(ids)).delete(synchronize_session=False)
+    tasks = db.query(models.TaskMeta.task_id).filter(models.TaskMeta.assignment_id.in_(ids))
+    db.query(models.GradeRequest).filter(models.GradeRequest.task_id.in_(tasks)).delete(synchronize_session=False)
+
+
 def delete_assignment_tree(db: Session, assignment_id: str) -> bool:
     assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
     if not assignment:
         return False
+    _delete_grading_data(db, [assignment_id])
     db.query(models.ImportTemplate).filter(
         models.ImportTemplate.assignment_id == assignment_id
     ).delete(synchronize_session=False)
@@ -706,6 +718,7 @@ def delete_class_tree(db: Session, class_id: str) -> bool:
         .all()
     ]
     if assignment_ids:
+        _delete_grading_data(db, assignment_ids)
         db.query(models.ImportTemplate).filter(
             models.ImportTemplate.assignment_id.in_(assignment_ids)
         ).delete(synchronize_session=False)
@@ -752,6 +765,7 @@ def delete_course_tree(db: Session, course_id: str) -> bool:
             .all()
         ]
     if assignment_ids:
+        _delete_grading_data(db, assignment_ids)
         db.query(models.ImportTemplate).filter(
             models.ImportTemplate.assignment_id.in_(assignment_ids)
         ).delete(synchronize_session=False)
