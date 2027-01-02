@@ -89,7 +89,9 @@ homework/
 .geminiignore
 .specify/
 AGENTS.md
-doc/
+doc/*
+!doc/__init__.py
+!doc/cli_agent_guide.md
 specs/001-responses-api-migration/
 
 # Web Panel Database

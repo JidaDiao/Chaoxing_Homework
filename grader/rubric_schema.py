@@ -98,7 +98,10 @@ def render_rubric_markdown(rubric):
 def question_limits(plan):
     """Older all-subjective exports have no point scale. Allocate exactly 100."""
     if plan.platform_scale:
-        return {k: q["max_score"] for k, q in plan.questions.items()}
+        limits = {k: q.get("max_score") for k, q in plan.questions.items()}
+        if any(value is None for value in limits.values()):
+            raise ValueError("平台主观题分值缺失")
+        return limits
     if not plan.questions:
         return {}
     each, remainder = divmod(10000, len(plan.questions))

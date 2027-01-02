@@ -23,6 +23,10 @@ from .assignment_stats import latest_results
 Row = models.GradingRubric
 
 
+class NotFoundError(Exception):
+    """The requested assignment does not exist."""
+
+
 class Conflict(RuntimeError):
     pass
 
@@ -203,12 +207,17 @@ def _alerts(data):
     ]
 
 
+def _accepted_blank_mode(question):
+    mode = question["grading_mode"]
+    return "skipped_full_credit" if mode == "standard" else mode
+
+
 class RubricService:
     def __init__(self, db, assignment_id):
         self.db = db
         self.assignment = db.get(models.Assignment, assignment_id)
         if not self.assignment:
-            raise LookupError("作业不存在")
+            raise NotFoundError("作业不存在")
         group = db.get(models.CourseClass, self.assignment.class_id)
         if not group:
             raise Conflict("作业班级缺失")
@@ -395,13 +404,12 @@ class RubricService:
 
     def _regenerate(self, data):
         decisions = [p for p in data["common_patterns"] if p["decision"] != "pending"]
+        previous = data.get("rubric", {}).get("questions", {})
         generated = _generate(
             self.payload, data["teacher_note"], data["question_notes"], decisions
         )
         data.update(generated)
         patterns = data["common_patterns"]
-        if any(p["id"].startswith("scan:") for p in patterns):
-            raise ValueError("模型发现编号使用了预留前缀")
         _signals(self.stats, patterns)
         for old in decisions:
             for pattern in patterns:
@@ -420,8 +428,10 @@ class RubricService:
                 pattern["id"].startswith("scan:blank:")
                 and pattern["decision"] == "accepted"
             ):
-                data["rubric"]["questions"][pattern["qid"]]["grading_mode"] = (
-                    "skipped_full_credit"
+                qid = pattern["qid"]
+                question = data["rubric"]["questions"][qid]
+                question["grading_mode"] = _accepted_blank_mode(
+                    previous.get(qid, question)
                 )
         data["source_rubric_id"] = None
 
@@ -436,21 +446,22 @@ class RubricService:
             p["id"] for p in data["common_patterns"]
         }:
             raise ValueError("共性编号无效或决策冲突")
+        previous = data["rubric"]["questions"]
         if body.rubric is not None:
             if body.regenerate:
                 raise ValueError("不能同时替换标准与重新生成")
-            data["rubric"] = (
-                body.rubric
-                .check_limits(self.limits)
-                .model_dump()
-            )
+            data["rubric"] = body.rubric.check_limits(self.limits).model_dump()
         for p in data["common_patterns"]:
             if p["id"] in accept | reject:
                 p["decision"] = "accepted" if p["id"] in accept else "rejected"
                 if p["id"].startswith("scan:blank:"):
-                    data["rubric"]["questions"][p["qid"]]["grading_mode"] = (
-                        "skipped_full_credit" if p["id"] in accept else "standard"
-                    )
+                    question = data["rubric"]["questions"][p["qid"]]
+                    if p["id"] in reject:
+                        question["grading_mode"] = "standard"
+                    elif question["grading_mode"] == "standard":
+                        question["grading_mode"] = _accepted_blank_mode(
+                            previous[p["qid"]]
+                        )
         if body.regenerate:
             self._regenerate(data)
         return self._save(data)

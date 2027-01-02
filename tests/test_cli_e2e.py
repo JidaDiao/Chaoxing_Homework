@@ -1,11 +1,15 @@
 """No remote services, real SQLite, Excel files and task workers."""
 
+import asyncio
+import base64
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import xlrd
@@ -17,7 +21,8 @@ from cli.main import main
 from grader.llm_client import LLMClient
 from tests.test_consistent_grading import mark
 from tests.web_panel.test_rubrics_api import draft, seed
-from web_panel import database, models
+from web_panel import crud, database, models, schemas
+from web_panel.services.chaoxing_client import chaoxing_client
 
 
 @pytest.fixture
@@ -92,6 +97,73 @@ def local(tmp_path, monkeypatch, capsys):
 
     yield run
     engine.dispose()
+
+
+@pytest.fixture
+def qr_login(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    qr = schemas.QRCodePayload(
+        qr_id="offline", image_base64=base64.b64encode(b"qr").decode()
+    )
+    monkeypatch.setattr(chaoxing_client, "start_qr_login", AsyncMock(return_value=qr))
+    close = AsyncMock()
+    monkeypatch.setattr(chaoxing_client, "_close_qr_session", close)
+    paths = []
+
+    async def confirm(*args):
+        (path,) = tmp_path.glob("*.png")
+        assert path.read_bytes() == b"qr"
+        paths.append(path)
+        return schemas.SessionStatus(status="active")
+
+    monkeypatch.setattr(chaoxing_client, "confirm_qr_login", confirm)
+    return paths, close
+
+
+def test_qr_wait_twice_uses_distinct_temporary_files(local, qr_login, tmp_path):
+    paths, close = qr_login
+    for _ in range(2):
+        assert local("auth", "login-qr", "--wait")["status"] == "active"
+    assert close.await_count == 2
+    assert len(set(paths)) == 2
+    assert not list(tmp_path.glob("*.png"))
+
+
+def test_qr_wait_timeout_then_retry(local, qr_login, monkeypatch, tmp_path):
+    paths, close = qr_login
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            chaoxing_client,
+            "confirm_qr_login",
+            AsyncMock(side_effect=asyncio.TimeoutError),
+        )
+        assert "超时" in local("auth", "login-qr", "--wait", code=3)["error"]
+    assert not list(tmp_path.glob("*.png"))
+    assert local("auth", "login-qr", "--wait")["status"] == "active"
+    assert close.await_count == 2
+    assert not paths[0].exists()
+
+
+def test_qr_wait_explicit_png_is_retained(local, qr_login, tmp_path):
+    path = tmp_path / "saved.png"
+    local("auth", "login-qr", "--wait", "--save-png", str(path))
+    assert path.read_bytes() == b"qr"
+
+
+def test_catalog_review_counts_and_badge(local):
+    with database.SessionLocal() as db:
+        result = crud.get_latest_crawl_result_by_assignment(db, "a")
+        payload = json.loads(result.payload_json)
+        payload["学生回答"]["甲"]["q"] = {"has_attachment": True}
+        payload["student_meta"] = {"乙": {"grading_review": True}}
+        result.payload_json = json.dumps(payload)
+        db.commit()
+    draft = local("rubric", "prepare", "a")
+    (row,) = local("catalog", "assignments", "a", "--only-ungraded")
+    assert row["manual_review_count"] == 2
+    assert row["has_attachment_manual_review"] is True
+    assert row["rubric"]["rubric_id"] == draft["id"]
+    assert "review_url" not in row
 
 
 def test_cli_workflow(local, tmp_path):

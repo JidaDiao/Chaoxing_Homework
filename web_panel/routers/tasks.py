@@ -3,6 +3,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from typing import List
 from .. import crud, schemas, dependencies, models, database
+from ..services.rubric_service import Conflict, NotFoundError
 from ..services.task_manager import task_manager
 from ..services.logger import task_logger
 import asyncio
@@ -23,6 +24,20 @@ router = APIRouter(
 def list_tasks(skip: int = 0, limit: int = 20, db: Session = Depends(dependencies.get_db)):
     return db.query(models.Task).order_by(models.Task.start_time.desc()).offset(skip).limit(limit).all()
 
+
+async def _start_task(db: Session, task_type: str, assignment_id: str | None, **options):
+    try:
+        return await task_manager.start_task(
+            task_type, db, assignment_id=assignment_id, **options
+        )
+    except NotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @router.post("/", response_model=schemas.Task, status_code=status.HTTP_202_ACCEPTED)
 async def create_task(task: schemas.TaskCreate, db: Session = Depends(dependencies.get_db),
                       current_user=Depends(dependencies.get_current_user)):
@@ -32,14 +47,12 @@ async def create_task(task: schemas.TaskCreate, db: Session = Depends(dependenci
         raise HTTPException(422, "auto_accept_oral 需要 auto_approve")
     if (task.rubric_id or task.auto_approve) and (task.type != "grade" or not task.assignment_id):
         raise HTTPException(422, "评分标准参数仅限指定作业的批改任务")
-    try:
-        return await task_manager.start_task(task.type, db, assignment_id=task.assignment_id,
-                                             auto_approve=task.auto_approve, auto_accept_oral=task.auto_accept_oral,
-                                             rubric_id=task.rubric_id)
-    except LookupError as exc:
-        raise HTTPException(404, "作业不存在") from exc
-    except Exception as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    return await _start_task(
+        db, task.type, task.assignment_id,
+        auto_approve=task.auto_approve,
+        auto_accept_oral=task.auto_accept_oral,
+        rubric_id=task.rubric_id,
+    )
 
 @router.post("/{task_id}/cancel", response_model=schemas.Task)
 async def cancel_task(task_id: str, db: Session = Depends(dependencies.get_db)):
@@ -56,18 +69,38 @@ async def resume_task(task_id: str, db: Session = Depends(dependencies.get_db)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
 
 @router.post("/{task_id}/retry", response_model=schemas.Task)
-async def retry_task(task_id: str, db: Session = Depends(dependencies.get_db)):
+async def retry_task(
+    task_id: str,
+    db: Session = Depends(dependencies.get_db),
+    current_user=Depends(dependencies.get_current_user),
+):
     task = db.query(models.Task).filter(models.Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+    if task.type == "grade":
+        dependencies.require_admin(current_user)
     if task.status == "running":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="任务正在运行中")
-    try:
-        meta = crud.get_task_meta(db, task_id)
-        assignment_id = meta.assignment_id if meta else None
-        return await task_manager.start_task(task.type, db, assignment_id=assignment_id)
-    except Exception as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    meta = crud.get_task_meta(db, task_id)
+    assignment_id = meta.assignment_id if meta else None
+    options = {}
+    saved = db.get(models.GradeRequest, task_id) if task.type == "grade" else None
+    if saved:
+        if not assignment_id:
+            raise HTTPException(409, "原批改任务缺少作业信息")
+        try:
+            original = json.loads(saved.options_json)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(409, "原批改选项无效") from exc
+        if not isinstance(original, dict):
+            raise HTTPException(409, "原批改选项无效")
+        # Revalidate the rubric on enqueue instead of copying an old version or fingerprint.
+        keys = (
+            "auto_approve", "auto_accept_oral", "rubric_id",
+            "note", "batch_size", "concurrency",
+        )
+        options = {key: original[key] for key in keys if key in original}
+    return await _start_task(db, task.type, assignment_id, **options)
 
 @router.delete("/{task_id}")
 def delete_task(task_id: str, db: Session = Depends(dependencies.get_db)):

@@ -152,7 +152,11 @@ def _invoke(args, warnings, actions):
     from web_panel import database, models
     from web_panel.config_provider import get_config
     from web_panel.services.config_loader import seed_configs
-    from web_panel.services.rubric_service import ConfirmationRequired, Conflict
+    from web_panel.services.rubric_service import (
+        ConfirmationRequired,
+        Conflict,
+        NotFoundError,
+    )
     from utils import set_image_config_resolver
     from .commands import execute
 
@@ -170,7 +174,7 @@ def _invoke(args, warnings, actions):
             return asyncio.run(execute(db, args, warnings, actions))
         except ConfirmationRequired as exc:
             raise Failure(5, str(exc), actions) from exc
-        except (Conflict, LookupError) as exc:
+        except (Conflict, NotFoundError) as exc:
             raise Failure(4, str(exc)) from exc
         except HTTPException as exc:
             code = (

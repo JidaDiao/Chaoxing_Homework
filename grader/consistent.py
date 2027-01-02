@@ -49,6 +49,8 @@ def parse_draft(data, limits, precheck, anchors):
         raise ValueError("共性编号重复")
     count = precheck["student_count"]
     for p in patterns:
+        if p.id.startswith("scan:"):
+            raise ValueError("模型发现编号使用了预留前缀")
         if p.qid not in limits or p.affected_count > count:
             raise ValueError("共性题号或影响人数不符")
         p.affected_ratio = p.affected_count / (count or 1)

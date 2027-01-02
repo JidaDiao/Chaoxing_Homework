@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from web_panel import crud, database, models
+from web_panel import crud, database, models, schemas, security_utils
 from web_panel.services import config_loader
 from web_panel.services.rubric_service import RubricService, Conflict
 from grader.llm_client import LLMClient
@@ -230,3 +230,140 @@ def test_contract_schema_and_authorization(api):
     assert api.get("/assignments/a/rubric").status_code == 401
     assert api.post("/assignments/a/rubric/prepare").status_code == 401
     assert api.get("/assignments/rubric-statuses?assignment_ids=a").status_code == 401
+
+
+@pytest.mark.parametrize("omit", [True, False])
+def test_missing_platform_limit_is_invalid_not_missing_assignment(api, omit):
+    with database.SessionLocal() as db:
+        result = crud.get_latest_crawl_result_by_assignment(db, "a")
+        payload = json.loads(result.payload_json)
+        payload["题目"]["r"]["is_objective"] = True
+        question = payload["题目"]["q"]
+        if omit:
+            del question["max_score"]
+        else:
+            question["max_score"] = None
+        result.payload_json = json.dumps(payload)
+        db.commit()
+    path = "/assignments/a/rubric"
+    task = {"type": "grade", "assignment_id": "a", "auto_approve": True}
+    for response in (
+        api.get(path),
+        api.post(path + "/prepare"),
+        api.post("/tasks/", json=task),
+    ):
+        assert response.status_code == 422
+        assert "分值缺失" in response.json()["detail"]
+    assert api.get("/assignments/missing/rubric").status_code == 404
+    assert (
+        api.post("/tasks/", json={**task, "assignment_id": "missing"}).status_code
+        == 404
+    )
+
+
+@pytest.mark.parametrize("same_request", [True, False])
+def test_accept_blank_preserves_redistribution(api, same_request):
+    path = "/assignments/a/rubric"
+    rubric = api.post(path + "/prepare").json()["rubric"]
+    rubric["questions"]["q"]["grading_mode"] = "skipped_redistribute"
+    update = {"accept_patterns": ["scan:blank:q"]}
+    if same_request:
+        update["rubric"] = rubric
+    else:
+        api.put(path, json={"rubric": rubric}).raise_for_status()
+    accepted = api.put(path, json=update).json()
+    assert accepted["common_patterns"][0]["decision"] == "accepted"
+    assert (
+        accepted["rubric"]["questions"]["q"]["grading_mode"] == "skipped_redistribute"
+    )
+    regenerated = api.put(path, json={"regenerate": True}).json()
+    assert (
+        regenerated["rubric"]["questions"]["q"]["grading_mode"]
+        == "skipped_redistribute"
+    )
+    rejected = api.put(path, json={"reject_patterns": ["scan:blank:q"]}).json()
+    assert rejected["rubric"]["questions"]["q"]["grading_mode"] == "standard"
+
+
+def test_reserved_pattern_id_retries_inside_draft_generation(api, monkeypatch):
+    prompts = []
+
+    def generate(self, **kwargs):
+        prompts.append(kwargs["instructions"])
+        result = draft(**kwargs)
+        result.parsed_json["common_patterns"].append(
+            {
+                "id": "scan:blank:q" if len(prompts) == 1 else "variant-1",
+                "qid": "q",
+                "type": "acceptable_variant",
+                "description": "等价命令",
+                "affected_count": 1,
+                "affected_ratio": 0.25,
+                "suggestion": "接受",
+            }
+        )
+        return result
+
+    with database.SessionLocal() as db:
+        crud.update_config(db, "retry_backoff_sec", 0)
+    monkeypatch.setattr(LLMClient, "create_response", generate)
+    response = api.post("/assignments/a/rubric/prepare")
+    assert response.status_code == 200
+    assert len(prompts) == 2 and all("scan:" in prompt for prompt in prompts)
+    assert [p["id"] for p in response.json()["common_patterns"]] == [
+        "variant-1",
+        "scan:blank:q",
+    ]
+
+
+def test_grade_retry_requires_admin_and_keeps_original_options(api):
+    from tests.web_panel.test_tasks import _finish_tasks
+
+    rubric_id = api.post("/assignments/a/rubric/prepare").json()["id"]
+    options = {"auto_approve": True, "auto_accept_oral": True, "rubric_id": rubric_id}
+    task = api.post(
+        "/tasks/", json={"type": "grade", "assignment_id": "a", **options}
+    ).json()
+    api.portal.call(_finish_tasks)
+    with database.SessionLocal() as db:
+        db.get(models.Task, task["id"]).status = "failed"
+        crud.create_user(
+            db, schemas.UserCreate(username="reader", password="offline-test")
+        )
+    url = f"/tasks/{task['id']}/retry"
+    token = security_utils.create_access_token({"sub": "reader"})
+    denied = api.post(url, headers={"Authorization": f"Bearer {token}"})
+    assert denied.status_code == 403
+    assert len(api.get("/tasks/").json()) == 1
+    retry = api.post(url)
+    api.portal.call(_finish_tasks)
+    assert retry.status_code == 200
+    retry_id = retry.json()["id"]
+    assert retry_id != task["id"]
+    with database.SessionLocal() as db:
+        stored = json.loads(db.get(models.GradeRequest, retry_id).options_json)
+        assert {key: stored[key] for key in options} == options
+        assert crud.get_task_meta(db, retry_id).assignment_id == "a"
+
+
+@pytest.mark.parametrize(
+    ("saved", "reason"),
+    [
+        ("{", "原批改选项无效"),
+        (json.dumps({"auto_approve": True, "rubric_id": "stale"}), "标准不属于"),
+    ],
+)
+def test_grade_retry_rejects_invalid_request_before_enqueue(api, saved, reason):
+    path = "/assignments/a/rubric"
+    api.post(path + "/prepare").raise_for_status()
+    api.post(path + "/lock").raise_for_status()
+    with database.SessionLocal() as db:
+        db.add(models.Task(id="original", type="grade", status="failed"))
+        db.flush()
+        db.add(models.TaskMeta(task_id="original", assignment_id="a"))
+        db.add(models.GradeRequest(task_id="original", options_json=saved))
+        db.commit()
+    response = api.post("/tasks/original/retry")
+    assert response.status_code == 409
+    assert reason in response.json()["detail"]
+    assert [task["id"] for task in api.get("/tasks/").json()] == ["original"]

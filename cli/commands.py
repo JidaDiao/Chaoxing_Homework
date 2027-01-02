@@ -9,9 +9,11 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 
 from web_panel import crud, models, schemas
 from web_panel.services import plagiarism_service as plagiarism, scores
+from web_panel.services.assignment_stats import with_review_counts
 from web_panel.services.chaoxing_client import chaoxing_client
 from web_panel.services.rubric_service import (
     RubricService,
@@ -81,6 +83,7 @@ async def _auth(db, a):
         result = await chaoxing_client.login_with_password(db, user.id, name, password)
     else:
         qr = await chaoxing_client.start_qr_login()
+        temporary_png = None
         try:
             if a.save_png:
                 a.save_png.write_bytes(base64.b64decode(qr.image_base64, validate=True))
@@ -91,12 +94,12 @@ async def _auth(db, a):
                     "image_base64": None if a.save_png else qr.image_base64,
                 }
             if not a.save_png:
-                path = Path("cx-login.png")
-                with path.open("xb") as f:
+                with tempfile.NamedTemporaryFile(
+                    prefix="cx-login-", suffix=".png", delete=False
+                ) as f:
+                    temporary_png = Path(f.name)
                     f.write(base64.b64decode(qr.image_base64, validate=True))
-            else:
-                path = a.save_png
-            print(f"请扫描 {path}", file=sys.stderr, flush=True)
+            print(f"请扫描 {a.save_png or temporary_png}", file=sys.stderr, flush=True)
 
             async def wait_for_scan():
                 while True:
@@ -115,7 +118,11 @@ async def _auth(db, a):
             except asyncio.TimeoutError as exc:
                 raise Failure(3, "二维码登录超时") from exc
         finally:
-            await chaoxing_client._close_qr_session()
+            try:
+                if temporary_png is not None:
+                    temporary_png.unlink(missing_ok=True)
+            finally:
+                await chaoxing_client._close_qr_session()
     if result.status != "active":
         raise Failure(3, "登录未成功")
     return result
@@ -192,11 +199,11 @@ async def _catalog(db, a):
             schemas.CourseClass.model_validate(r)
             for r in crud.list_classes(db, a.course_id)
         ]
-    rows = crud.list_assignments(db, a.class_id)
+    rows = with_review_counts(db, crud.list_assignments(db, a.class_id))
     states = badges(db, [r.id for r in rows])
     return [
         {
-            **schemas.Assignment.model_validate(r).model_dump(exclude={"review_url"}),
+            **r.model_dump(exclude={"review_url"}),
             "rubric": states[r.id],
         }
         for r in rows

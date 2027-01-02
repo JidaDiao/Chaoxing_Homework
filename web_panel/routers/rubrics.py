@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from grader.score_processor_v2 import GradingError
 from .. import dependencies, schemas
-from ..services.rubric_service import Conflict, RubricService, badges
+from ..services.rubric_service import Conflict, NotFoundError, RubricService, badges
 
 
 router = APIRouter(
@@ -16,8 +16,8 @@ admin = [Depends(dependencies.require_admin)]
 def service(assignment_id: str, db: Session = Depends(dependencies.get_db)):
     try:
         yield RubricService(db, assignment_id)
-    except LookupError as exc:
-        raise HTTPException(404, "作业不存在") from exc
+    except NotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
     except Conflict as exc:
         raise HTTPException(409, str(exc)) from exc
     except GradingError as exc:
