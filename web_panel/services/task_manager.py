@@ -21,6 +21,7 @@ from .logger import task_logger, QueueHandler
 from core.browser import BrowserManager
 from core.homework import merge_results
 from .scores import ScoreBook
+from .rubric_service import RubricService, Conflict, ConfirmationRequired
 from .workspaces import child, task_directory, workspace_lock
 from crawler.processor import HomeworkProcessor, UploadUnconfirmed
 from grader.file_manager import FileManager
@@ -76,24 +77,57 @@ class TaskManager:
             )
         return cls._instance
 
-    async def start_task(self, task_type: str, db: Session, assignment_id: Optional[str] = None):
+    def _grade_options(self, db, assignment_id, **options):
+        service = RubricService(db, assignment_id)
+        current = service.show()
+        if options.get("rubric_id") and options["rubric_id"] != current["id"]:
+            raise Conflict("标准不属于当前作业或题目已变化")
+        if options.get("auto_accept_oral") and not options.get("auto_approve"):
+            raise ValueError("auto_accept_oral 需要 auto_approve")
+        if current["status"] != "locked" and not options.get("auto_approve"):
+            raise ConfirmationRequired("请先审阅并锁定评分标准")
+        if current["status"] == "locked" and options.get("note") not in (None, current["teacher_note"]):
+            raise Conflict("修改补充说明需先解锁")
+        return {**options, "rubric_id": current["id"], "version": current.get("updated_at"),
+                "fingerprint": current["question_fingerprint"]}
+
+    async def start_task(self, task_type: str, db: Session, assignment_id: Optional[str] = None, **options):
         async with self._lock:
-            if task_type not in ("grade", "upload"):
-                if self._running_tasks:
-                    return await self._queue_task(db, task_type, assignment_id)
-                return await self._start_task_now(db, task_type, assignment_id)
+            grade_options = None
+            if task_type == "grade" and assignment_id:
+                grade_options = self._grade_options(db, assignment_id, **options)
+            start = self._can_start_grade_task() if task_type == "grade" else not self._running_tasks
+            create = self._start_task_now if start else self._queue_task
+            return await create(db, task_type, assignment_id, grade_options)
 
-            if task_type == "upload":
-                if self._running_tasks:
-                    return await self._queue_task(db, task_type, assignment_id)
-                return await self._start_task_now(db, task_type, assignment_id)
+    def _locked_snapshot(self, task_id, assignment_id, config):
+        with database.SessionLocal() as db:
+            saved = db.get(models.GradeRequest, task_id)
+            options = json.loads(saved.options_json) if saved else {}
+            service = RubricService(db, assignment_id)
+            if saved and (options["fingerprint"] != service.fp or
+                          options["version"] != service.show().get("updated_at")):
+                raise Conflict("排队期间题目或标准已变化，请重新发起批改")
+            for key, field in (("batch_size", "llm_batch_size"), ("concurrency", "llm_concurrency")):
+                if options.get(key):
+                    setattr(config, field, options[key])
+            snapshot = service.for_grading(**{key: options[key] for key in (
+                "rubric_id", "auto_approve", "auto_accept_oral", "note"
+            ) if key in options})
+            if saved and options["version"] != snapshot["updated_at"]:
+                options.update(version=snapshot["updated_at"], rubric_id=snapshot["id"])
+                saved.options_json = json.dumps(options)
+                db.commit()
+            return snapshot
 
-            if self._has_running_non_grade():
-                return await self._queue_task(db, task_type, assignment_id)
-
-            if self._can_start_grade_task():
-                return await self._start_task_now(db, task_type, assignment_id)
-            return await self._queue_task(db, task_type, assignment_id)
+    async def wait_for_task(self, db, task_id):
+        future = self._task_futures.get(task_id)
+        if task_id == self._current_crawl_job_id:
+            future = self._current_crawl_job_future
+        if future:
+            await future
+        db.expire_all()
+        return db.get(models.Task, task_id)
 
     def _attach_log_handlers(self, task_id: str) -> Tuple[List[logging.Handler], str]:
         log_dir = Path(os.getenv("LOG_DIR", "logs"))
@@ -148,7 +182,7 @@ class TaskManager:
             running_grade = sum(1 for task_type in self._running_tasks.values() if task_type == "grade")
         return running_grade < self._resolve_grade_parallelism()
 
-    async def _queue_task(self, db: Session, task_type: str, assignment_id: Optional[str]) -> models.Task:
+    async def _queue_task(self, db: Session, task_type: str, assignment_id: Optional[str], options=None) -> models.Task:
         task_id = str(uuid.uuid4())
         db_task = models.Task(
             id=task_id,
@@ -157,13 +191,15 @@ class TaskManager:
             start_time=datetime.utcnow(),
         )
         db.add(db_task)
+        if assignment_id:
+            db.add(models.TaskMeta(task_id=task_id, assignment_id=assignment_id))
+        if options:
+            db.add(models.GradeRequest(task_id=task_id, options_json=json.dumps(options)))
         db.commit()
         db.refresh(db_task)
-        if assignment_id:
-            crud.upsert_task_meta(db, task_id, assignment_id)
         return db_task
 
-    async def _start_task_now(self, db: Session, task_type: str, assignment_id: Optional[str]) -> models.Task:
+    async def _start_task_now(self, db: Session, task_type: str, assignment_id: Optional[str], options=None) -> models.Task:
         task_id = str(uuid.uuid4())
         db_task = models.Task(
             id=task_id,
@@ -172,14 +208,16 @@ class TaskManager:
             start_time=datetime.utcnow(),
         )
         db.add(db_task)
+        if assignment_id:
+            db.add(models.TaskMeta(task_id=task_id, assignment_id=assignment_id))
+        if options:
+            db.add(models.GradeRequest(task_id=task_id, options_json=json.dumps(options)))
         db.commit()
         db.refresh(db_task)
         handlers, log_path = self._attach_log_handlers(task_id)
         db_task.log_path = log_path
         db.commit()
         db.refresh(db_task)
-        if assignment_id:
-            crud.upsert_task_meta(db, task_id, assignment_id)
         self._running_tasks[task_id] = task_type
         self._task_futures[task_id] = asyncio.create_task(self._run_task(task_id, task_type, assignment_id))
         self._set_progress(task_id, "running", 0, 0, "任务初始化")
@@ -382,13 +420,20 @@ class TaskManager:
                         self._set_progress(task_id, state, total, completed, message)
 
                     homework_dirs = None
+                    snapshot = None
                     if assignment_id:
+                        snapshot = await asyncio.to_thread(self._locked_snapshot, task_id, assignment_id, config)
                         workspace = self._prepare_grade_workspace(assignment_id, task_id)
+                        from core.homework import compute_question_fingerprint
+                        payload = FileManager.import_json_file(str(workspace / "answer.json"))
+                        if compute_question_fingerprint(payload) != snapshot["question_fingerprint"]:
+                            raise Conflict("题目已变化，请重新确认标准")
                         homework_dirs = [str(workspace)]
                     grader = HomeworkGrader(
                         config=config,
                         progress_callback=progress_callback,
                         homework_dirs=homework_dirs,
+                        locked_rubric=snapshot,
                     )
                     loop = asyncio.get_running_loop()
                     ctx = copy_context()

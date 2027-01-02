@@ -24,9 +24,20 @@ def list_tasks(skip: int = 0, limit: int = 20, db: Session = Depends(dependencie
     return db.query(models.Task).order_by(models.Task.start_time.desc()).offset(skip).limit(limit).all()
 
 @router.post("/", response_model=schemas.Task, status_code=status.HTTP_202_ACCEPTED)
-async def create_task(task: schemas.TaskCreate, db: Session = Depends(dependencies.get_db)):
+async def create_task(task: schemas.TaskCreate, db: Session = Depends(dependencies.get_db),
+                      current_user=Depends(dependencies.get_current_user)):
+    if task.type == "grade" and task.assignment_id:
+        dependencies.require_admin(current_user)
+    if task.auto_accept_oral and not task.auto_approve:
+        raise HTTPException(422, "auto_accept_oral 需要 auto_approve")
+    if (task.rubric_id or task.auto_approve) and (task.type != "grade" or not task.assignment_id):
+        raise HTTPException(422, "评分标准参数仅限指定作业的批改任务")
     try:
-        return await task_manager.start_task(task.type, db, assignment_id=task.assignment_id)
+        return await task_manager.start_task(task.type, db, assignment_id=task.assignment_id,
+                                             auto_approve=task.auto_approve, auto_accept_oral=task.auto_accept_oral,
+                                             rubric_id=task.rubric_id)
+    except LookupError as exc:
+        raise HTTPException(404, "作业不存在") from exc
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
 

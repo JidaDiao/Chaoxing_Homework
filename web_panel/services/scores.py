@@ -10,6 +10,11 @@ from statistics import mean, median
 import tempfile
 from datetime import datetime, timezone
 
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from fastapi import HTTPException
+from .workspaces import workspace_lock
+from .. import models
 from grader.file_manager import FileManager
 from core.homework import student_info
 from .. import crud, schemas
@@ -149,6 +154,7 @@ class ScoreBook:
             name=name,
             student_id=str(sid) if sid is not None else None,
             original_score=raw,
+            question_scores=original.get("question_scores") if isinstance(original, dict) else None,
             normalized_score=scaled,
             manual_score=manual,
             final_score=final,
@@ -269,3 +275,40 @@ class ScoreBook:
         if len(candidates) != 1:
             raise ValueError("无法确定唯一的批改模板")
         return child(self.directory, candidates[0].name)
+
+
+def _assignment(db, assignment_id):
+    assignment = db.get(models.Assignment, assignment_id)
+    if not assignment:
+        raise HTTPException(404, "作业不存在")
+    return assignment
+
+
+def read_scores(db, assignment_id):
+    with workspace_lock:
+        assignment = _assignment(db, assignment_id)
+        try:
+            return ScoreBook(db, assignment_id).response(assignment)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "无法读取成绩，请检查批改目录和答卷格式") from exc
+
+
+def update_scores(db, assignment_id, body):
+    with workspace_lock:
+        try:
+            if db.get_bind().dialect.name == "sqlite":
+                db.execute(text("BEGIN IMMEDIATE"))
+            assignment = _assignment(db, assignment_id)
+            book = ScoreBook(db, assignment_id)
+            if not book.directory:
+                raise HTTPException(400, "没有成功批改的工作目录")
+            names = {item.name for item in body.overrides}
+            if len(names) != len(body.overrides) or names.difference(book.names):
+                raise HTTPException(422, "学生不存在或姓名重复")
+            return book.save(db, body.overrides, assignment)
+        except HTTPException:
+            raise
+        except (ValueError, OSError, SQLAlchemyError) as exc:
+            raise HTTPException(409, "成绩保存失败，请检查答卷、文件及模板匹配情况") from exc
+        finally:
+            db.rollback()

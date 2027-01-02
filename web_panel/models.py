@@ -166,3 +166,37 @@ class PlagiarismReview(Base):
     upload_task_id = Column(String, ForeignKey("tasks.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class Migration(Base):
+    __tablename__ = "applied_migrations"
+    key = Column(String, primary_key=True)
+
+
+class GradingRubric(Base):
+    __tablename__ = "grading_rubrics"
+
+    id = Column(String, primary_key=True, default=generate_uuid)
+    course_id = Column(String, ForeignKey("courses.id"), nullable=False, index=True)
+    assignment_id = Column(String, ForeignKey("assignments.id"), nullable=False, unique=True)
+    question_fingerprint = Column(String, index=True, nullable=False)
+    title = Column(String, nullable=False)
+    teacher_note = Column(Text, nullable=False, default="")
+    question_notes_json = Column(Text, nullable=False)
+    precheck_json = Column(Text, nullable=False)
+    ai_patterns_json = Column(Text, nullable=False)
+    rubric_json = Column(Text, nullable=False)
+    rubric_markdown = Column(Text, nullable=False)
+    anchors_json = Column(Text, nullable=False)
+    status = Column(String, nullable=False, default="draft")
+    source_rubric_id = Column(String, ForeignKey("grading_rubrics.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime, nullable=False)
+    __mapper_args__ = {"version_id_col": updated_at, "version_id_generator": False}
+
+
+class GradeRequest(Base):
+    """Task-local switches and pinned rubric version survive queueing and retries."""
+    __tablename__ = "grade_requests"
+    task_id = Column(String, ForeignKey("tasks.id"), primary_key=True)
+    options_json = Column(Text, nullable=False)

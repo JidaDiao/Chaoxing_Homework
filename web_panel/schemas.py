@@ -39,6 +39,9 @@ class TaskBase(BaseModel):
     type: str
 
 class TaskCreate(TaskBase):
+    auto_approve: bool = Field(False, strict=True)
+    auto_accept_oral: bool = Field(False, strict=True)
+    rubric_id: str | None = None
     assignment_id: Optional[str] = None
 
 class Task(TaskBase):
@@ -367,6 +370,7 @@ class ScoreUpdate(BaseModel):
 
 
 class StudentScoreItem(BaseModel):
+    question_scores: dict[str, dict[str, Any]] | None = None
     name: str
     student_id: str | None
     original_score: float | None
@@ -445,3 +449,29 @@ class StorageCleanupResult(BaseModel):
     reclaimed_bytes: int
     items: list[StorageCleanupItem]
     stats_after: StorageStats
+
+
+class RubricPrepare(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    teacher_note: str | None = None
+    question_notes: dict[str, str] | None = None
+    reuse_parallel: bool = False
+    reuse_from: str | None = None
+    regenerate: bool = False
+    expected_updated_at: str | None = None
+
+
+class RubricUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    teacher_note: str | None = None
+    question_notes: dict[str, str] | None = None
+    accept_patterns: list[str] = []
+    reject_patterns: list[str] = []
+    rubric: dict[str, Any] | None = None
+    regenerate: bool = False
+    expected_updated_at: str | None = None
+
+
+class RubricTransition(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    expected_updated_at: str | None = None

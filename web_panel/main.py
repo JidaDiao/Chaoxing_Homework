@@ -55,7 +55,7 @@ def create_app():
     from . import dependencies, models
     from .config_provider import get_config
     from .database import engine
-    from .routers import auth, config, tasks, course_crawl, autograde, data_admin, dashboard, scores, storage
+    from .routers import auth, config, tasks, course_crawl, autograde, data_admin, dashboard, scores, storage, rubrics
 
     set_image_config_resolver(get_config)
     models.Base.metadata.create_all(bind=engine)
@@ -65,12 +65,12 @@ def create_app():
         AutogradeStaticFiles(directory=STATIC_ROOT, autograde_assets_dir=AUTOGRADE_ASSETS),
         name="static",
     )
-    for module in (auth, config, tasks, course_crawl, autograde, data_admin, dashboard, scores, storage):
+    for module in (auth, config, tasks, course_crawl, autograde, data_admin, dashboard, scores, storage, rubrics):
         app.include_router(module.router)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
-        if request.scope.get("endpoint") is scores.update_scores:
+        if request.scope.get("endpoint") is scores.update_scores or "/rubric" in request.url.path:
             # Echoing a NaN/Infinity input makes Starlette fail to encode the 422.
             errors = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
             return JSONResponse({"detail": errors}, status_code=422)
