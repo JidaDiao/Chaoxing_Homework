@@ -84,3 +84,41 @@ def merge_results(existing, incoming):
         answers[name] = {mapping.get(k, k): v for k, v in entries.items()}
         meta[name] = incoming.get("student_meta", {}).get(name, {})
     return {**existing, **incoming, "题目": questions, "学生回答": answers, "student_meta": meta}
+
+
+def normalize_plain_text_answer(answer):
+    """Only normalize line endings. Even indentation can change code behaviour."""
+    if isinstance(answer, dict):
+        answer = answer.get("text")
+    if isinstance(answer, list):
+        answer = "\n".join(answer)
+    return (answer or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def question_keys(payload):
+    """Stable order also supplies the key translation when reusing a parallel class."""
+    from urllib.parse import urlsplit
+
+    def images(urls):
+        return [(u.hostname or "", u.path) for u in map(urlsplit, urls or [])]
+
+    keys = {}
+    for key, question in payload["题目"].items():
+        if question.get("is_objective"):
+            continue
+        stem = question.get("题干") or {}
+        points = question.get("max_score")
+        keys[key] = (
+            _stem({"题干": {"text": stem.get("text")}}) or "",
+            images(stem.get("images")), images(question.get("correct_images")),
+            "" if points is None else str(float(points)),
+        )
+    return dict(sorted(keys.items(), key=lambda item: (item[1], item[0])))
+
+
+def compute_question_fingerprint(payload):
+    import hashlib
+    import json
+
+    canonical = json.dumps(list(question_keys(payload).values()), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()

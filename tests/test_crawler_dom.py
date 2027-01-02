@@ -323,3 +323,14 @@ def test_homework_click_timeout_uses_iframe():
     url = asyncio.run(ChaoxingClient()._resolve_homework_list_url(CrawlerClient(page), "offline"))
     assert url == "https://mooc2-ans.chaoxing.com/mooc2-ans/work/list?id=22"
     link.click.assert_awaited_once_with(timeout=5000)
+
+
+def test_reference_code_and_images_preserved():
+    parser = HomeworkProcessor(None)
+    rows = parser._parse_student_answers("""
+        <div class="mark_item1"><dl id="stuanswer_8">answer</dl>
+        <dl id="correctanswer_8">参考答案：<pre>first<br>second</pre><img src="ref"></dl></div>""")
+    question = parser.format_results({"A": rows})["题目"]["题目1"]
+    assert question["正确答案"] == "first\nsecond"
+    assert question["correct_images"] == ["ref"]
+    assert not rows[0]["student_answer"]["images"]

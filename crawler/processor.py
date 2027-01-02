@@ -630,8 +630,9 @@ class HomeworkProcessor:
                 "question_id": qid, "question_type": kind, "max_score": maximum,
                 "is_objective": objective, "objective_score": student_answer.get("objective_score"),
                 "description": description, "student_answer": student_answer,
-                "correct_answer": re.sub(r"^(?:正确答案|参考答案)\s*[:：]\s*", "", correct.get_text(strip=True))
+                "correct_answer": re.sub(r"^(?:正确答案|参考答案)\s*[:：]\s*", "", correct.get_text("\n", strip=True))
                 if correct else "此题无参考答案",
+                "correct_images": self._extract_content(correct)["images"],
             })
         return answers
 
@@ -667,7 +668,8 @@ class HomeworkProcessor:
         for name, rows in student_data.items():
             entries = {}
             for row in rows:
-                question = {"题干": row["description"], "正确答案": row["correct_answer"]}
+                question = {"题干": row["description"], "正确答案": row["correct_answer"],
+                            "correct_images": row.get("correct_images", [])}
                 for field in ("question_id", "question_type", "max_score", "is_objective"):
                     question[field] = row.get(field)
                 key = align_question(questions, question, entries)
